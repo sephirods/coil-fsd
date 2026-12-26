@@ -1,58 +1,83 @@
 # Coil FSD
 
-Standalone Full Self-Driving mod for **Grand Theft Auto VI (build `1.0.2.1`)** running on **VISE** (tested on **LARP**).  
-Zero D3D12/DXGI hooks — renders cleanly over Frame Generation (DLSS / XeSS / FSR 2x+) via VISE's built-in DX12 ImGui HUD.
+Drive across Vice City without touching the wheel. **Coil FSD** is a standalone Full Self-Driving mod for **Grand Theft Auto VI (`1.0.2.1` + VISE / LARP)** with a clean **Tesla FSD-inspired dashboard** that shows the road, traffic, turns, and lane changes live as you ride.
 
-## Features
+---
 
-- **GPS Autodrive (4 modes, circular wrap):** `Street` (default, 100% road limit, obeys lights), `Cruise` (+25%), `Fast` (+55%), `Race` (no limit). Resumes last used mode on start.
-- **Smart Overtaking:** radar-checked lane passes with blind-spot dynamic rear margin, oncoming traffic safety guard, 350 ms side-lane debounce, minimum speed-delta filtering, and clean GPS re-entry.
-- **Direct 10 Hz GPS Reader (`fsd_radar.cpp`):** reads real Slot 0 (waypoint) & Slot 1 (mission) route geometry, local sharp bends, and native turn-by-turn instructions straight from memory (ignores RydeMe Slot 2 and race through-points).
-- **Hook-free 10 Hz Vehicle Radar:** scans the full vehicle pool with pitch-compensated bridge/underpass filtering, real vehicle dimensions, NPC blinker detection, and the 16 closest vehicles (lead car guaranteed).
-- **Coil FSD Live Mini-Widget:**
-  - Curved asphalt corridor following true GPS arc-length and perpendicular normals.
-  - Real lane count & conditional oncoming lane (adapts to road width and neighbor traffic, keeps your lane & blue GPS ribbon centered).
-  - Separate dashed amber S-curve overtake preview (keeps the main blue GPS line intact).
-  - Next-Turn HUD strip with vector icons (turn, keep, U-turn, arrive + distance).
-  - Lead-car lock bracket, following gap bar, ego crimson brake-light bloom, oncoming warm-white headlights, and blind-spot flank bars.
-  - Optional **Always show widget** toggle (OFF by default).
-- **Native Minimap Car Dots (optional, OFF by default):** uses the game's person-dot blip style (`0x811F9939`) so vehicles appear **only on the minimap** with zero 3D world dots.
-- **In-Game Settings Panel (`F1`):** full keyboard, controller (`LB/RB`, `D-Pad`, `A`, `B`), and mouse navigation; blocks game controls while open without stopping FSD; English (default) & Español; all keys/buttons rebindable.
-- **Clean Architecture:** split into `scripts/fsd.luau` + `scripts/lib/fsd_ui.luau` (well under VISE's 256 KB limit and Luau's 200-local register limit).
-- **Supports:** cars, motorcycles (half anti-drift), and boats/jetskis. Blocks aircraft, bicycles, and trains. FSD-only anti-drift steadying turns off automatically when disengaged.
+## What It Does
 
-## Installation
+- **Set a waypoint and go:** mark any spot on the map (or follow a mission route) and Coil FSD drives you there smoothly, brakes for turns and traffic lights, and parks when you arrive.
+- **4 driving styles** (switch anytime, even on the move):
+  - **Street** *(default)* — obeys the speed limit and stops at red lights.
+  - **Cruise** — drives 25% above the speed limit and stops at red lights.
+  - **Fast** — drives 55% above the speed limit and runs red lights when clear.
+  - **Race** — no speed cap, aggressive passing, runs red lights when clear.
+- **Smart overtaking:** spots slower cars ahead, checks your blind spot and oncoming traffic, turns on the blinker, and draws a dotted amber passing path before slipping cleanly back into your lane.
+- **Live FSD mini-display:** shows your speed, road speed limit, upcoming turn arrow and distance, curved road lanes matched to the real street, nearby traffic (with brake lights, oncoming headlights, and blind-spot alerts), and remaining trip distance.
+- **Instant takeover:** press gas or brake anytime and you immediately have the wheel back.
+- **Built-in settings menu (`F1`):** customize everything in-game with keyboard, controller, or mouse — in **English** or **Español**.
+- **Works on land and sea:** supports cars, motorcycles (gentler anti-drift), boats, and jet skis. Leaves planes, helicopters, trains, and bicycles alone.
+- **Optional minimap dots:** show nearby cars directly on GTA's own minimap (off by default).
+- **Optional always-on display:** keep the FSD screen visible inside your vehicle even when no driving mode is active (off by default).
 
-1. Download `CoilFSD-v1.0.0.zip` from [Releases](https://github.com/sephirods/coil-fsd/releases/latest).
-2. Extract directly into your VISE/LARP `bin` folder so these files land in place:
-   - `plugins/fsd-radar.asi`
-   - `scripts/fsd.luau`
-   - `scripts/lib/fsd_ui.luau`
-3. Start the game with a waypoint set (or mission GPS route).
+---
 
-## Default Controls
+## Quick Install
+
+1. Download **`CoilFSD-v1.0.0.zip`** from the [latest release](https://github.com/sephirods/coil-fsd/releases/latest).
+2. Extract the zip directly into your VISE/LARP **`bin`** folder.
+   - It places `plugins/fsd-radar.asi`, `scripts/fsd.luau`, and `scripts/lib/fsd_ui.luau`.
+3. Launch the game, get in a vehicle, set a waypoint on the map, and press **`LB + D-Pad Right`** (or **`Numpad 1`**).
+
+> **Tip:** Press **`F1`** anytime to open the Coil FSD settings panel. While the panel is open, game controls are paused so you won't accidentally honk, shoot, or turn the car.
+
+---
+
+## Controls
+
+Every key and controller button can be remapped inside **`F1 → Controls`**.
 
 | Action | Controller | Keyboard |
 | --- | --- | --- |
-| Start / Cycle mode | `LB + D-Pad Left / Right` | `Numpad 1` |
-| Take over / Disengage | `LT` / `RT` | `S` / `W` |
-| Open Coil FSD panel | — | `F1` |
+| Start / Switch mode | `LB + D-Pad Left / Right` | `Numpad 1` |
+| Take over / Stop | `LT` or `RT` | `S` or `W` |
+| Open settings panel | — | `F1` |
+| Navigate panel | `LB / RB`, `D-Pad`, `A`, `B` | `Q / E`, `Arrows`, `Enter`, `Esc` |
 
-*`LB + D-Pad Up/Down` and `Numpad 2 / -` are intentionally left free.*
+*`LB + D-Pad Up/Down` and `Numpad 2 / -` are left free for other mods.*
 
-## Default Display Settings
+---
 
-- Language: `English` (`Español` selectable in `F1 → Display`)
-- Default mode: `Street`
-- Notifications: `ON`
-- Opacity: `80%`
-- Widget position: `Auto` (bottom-right)
-- Real GPS curves: `ON`
-- Always show widget: `OFF`
-- Minimap car dots: `OFF`
-- Debug log: `OFF`
+## Default Settings
 
-## Building from Source
+- **Language:** English *(switch to Español in `F1 → Display`)*
+- **Starting mode:** Street
+- **Notifications:** On
+- **Widget opacity:** 80%
+- **Widget position:** Auto (bottom-right corner)
+- **Curved road preview:** On
+- **Always show widget:** Off
+- **Minimap car dots:** Off
+- **Debug log:** Off
+
+---
+
+## Technical Details & Credits
+
+<details>
+<summary><b>Click to expand (architecture, build instructions, and attribution)</b></summary>
+
+### Architecture
+
+- **`plugins/fsd_radar.cpp` (`fsd-radar.asi`)** — Read-only C++20 VISE plugin (`KERNEL32.dll`, `USER32.dll`, UCRT only). **Zero D3D12 / DXGI / MinHook hooks** and zero game memory writes, so it is safe alongside DLSS, XeSS, FSR, and Frame Generation `2x+`.
+  - `fsd:radar` (10 Hz): full vehicle-pool scan, pitch-compensated bridge/underpass vertical filter, real bounding-box dimensions, dynamic rear blind-spot margin, NPC turn-signal state, and the 16 closest vehicles (lead car guaranteed).
+  - `fsd:gps` (10 Hz): direct read-only GPS manager reader (`Slot 0` waypoint / `Slot 1` mission, skips `RydeMe` Slot 2 and race through-points), ordered local curve ahead, local sharp-bend detector, remaining arc-length, and native turn-by-turn instructions.
+  - `fsd:roads` (10 Hz, queried ~4 Hz): current road lane count (`PATH::GET_NTH_CLOSEST_VEHICLE_NODE_ID_WITH_HEADING`) stabilized over 6 consecutive readings.
+  - `fsd:mouse` (~30 Hz while panel open): Win32 cursor & click bridge restricted to the foreground game window.
+- **`scripts/fsd.luau`** — Driving state machine, GPS routing, smart overtaking with 350 ms side-lane debounce, kinematic queue stopping, traffic-light/rear reverse guards, parking, FSD-only anti-drift, and automatic blinkers.
+- **`scripts/lib/fsd_ui.luau`** — Separate UI module rendered through VISE's DX12 ImGui overlay (`vise.ui.on_hud`), keeping both scripts well under VISE's 256 KB watcher limit and Luau's 200-local register limit. Optional minimap-only dots use GTA VI's native person-dot blip style (`0x811F9939`) with 8-byte `REMOVE_BLIP` cleanup.
+
+### Build from Source
 
 Requires MinGW-w64 (`g++-mingw-w64-x86-64`):
 
@@ -62,11 +87,17 @@ x86_64-w64-mingw32-g++ -std=c++20 -O2 -Wall -Wextra -shared \
   -Iplugins plugins/fsd_radar.cpp -luser32 -o fsd-radar.asi
 ```
 
-## Credits & Attribution
+Releases are built and packaged automatically by GitHub Actions (`.github/workflows/release.yml`) when pushing a `v*` tag.
+
+### Credits & License
+
+Licensed under the [MIT License](LICENSE). Built with gratitude on community research:
 
 - [mirrox1337/better-driving](https://github.com/mirrox1337/better-driving) (MIT) — original base autopilot concept.
 - [letilav0/VISE](https://github.com/letilav0/VISE) (MIT) — script host ABI and DX12 ImGui HUD bridge.
 - [IkBrian/VI-CopBlips](https://github.com/IkBrian/VI-CopBlips) (MIT) — minimap-only person-dot blip research (`0x811F9939`).
-- [garuspl/gta6-gps-hud](https://github.com/garuspl/gta6-gps-hud) (MIT) & [Alexr03/x3GPS](https://github.com/Alexr03/x3GPS) (MIT) — GTA VI `1.0.2.1` GPS slot & turn instruction memory layout research.
+- [garuspl/gta6-gps-hud](https://github.com/garuspl/gta6-gps-hud) (MIT) & [Alexr03/x3GPS](https://github.com/Alexr03/x3GPS) (MIT) — GTA VI `1.0.2.1` GPS slot and turn-instruction layout research.
 
 Fan-made open-source project. Not affiliated with Rockstar Games or Take-Two Interactive.
+
+</details>
