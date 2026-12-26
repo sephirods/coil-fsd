@@ -1,0 +1,1761 @@
+// fsd-radar.asi — Read-only GTA VI 1.0.2.1 vehicle radar + direct GPS reader + Win32 mouse bridge
+// for Coil FSD (VISE).
+// ZERO GPU/D3D12/DXGI/SwapChain/MinHook hooks, ZERO memory writes: completely safe with LARP's DX12
+// wrapper, DLSS, XeSS, FSR, and Frame Generation 2x+.
+//
+// Emits:
+//   * "fsd:radar" (10 Hz while driving): scalar gaps/speeds/blinkers + up to 16 closest nearby
+//     vehicles in "cars":[[fwd,lat,hw,dir,lead,blk],...] (-4..65 m, ±10.5 m) for the mini-widget.
+//   * "fsd:gps"   (10 Hz while driving, plus one inactive clear on vehicle exit): direct GPS
+//     manager route curve ahead (~80 m, up to 24 ego-local [fwd,lat] points), nearest upcoming
+//     turn instruction (type == 2), remaining distance, slot index, and destination coords.
+//   * "fsd:mouse" (~30 Hz while panel is open): Win32 cursor pos & left button state for click/drag.
+
+#include "include/vise.h"
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdarg>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace {
+
+// Verified GTA VI 1.0.2.1 image identity (corroborated by VI-CopBlips/vise_runtime.cpp).
+constexpr std::uint32_t kExpectedCoffTimestamp = 0x6AF783D4u;
+constexpr std::uint64_t kExpectedImageSize = 0x0B06D000ull;
+
+// Verified GTA VI 1.0.2.1 vehicle/entity offsets (corroborated by ViceX, GotTwoApples, FasterMP).
+constexpr std::uint32_t kVehiclePoolRva = 0xABBE8C8u;
+constexpr std::uint32_t kCurrentVehicleRva = 0xAB760C8u;
+constexpr std::uint32_t kScriptHandleRva = 0x2A6520u;
+constexpr std::uint8_t kScriptHandlePrologue[16] = {
+    0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x38, 0xC5, 0xF8, 0x57, 0xC0, 0x48, 0x89, 0xD6};
+
+constexpr std::uint32_t kEntityRightOff = 0x40u;
+constexpr std::uint32_t kEntityForwardOff = 0x50u;
+constexpr std::uint32_t kEntityPositionOff = 0x70u;
+constexpr std::uint32_t kEntityIdOff = 0x9Cu;
+
+// Verified GTA VI 1.0.2.1 GPS manager layout (corroborated by gta6-gps-hud & x3GPS).
+constexpr std::uint32_t kGpsMgrPtrRva = 0x7BC7E88u;
+constexpr std::uint32_t kGpsManagerRva = 0x7457D40u;
+constexpr std::uint32_t kGpsSlotsOff = 0x30u;
+constexpr std::uint32_t kGpsSlotSize = 0x2FB90u;
+constexpr std::uint32_t kGpsCountOff = 0x10u;
+constexpr std::uint32_t kGpsInstrCapOff = 0x80u;
+constexpr std::uint32_t kGpsInstrLiveOff = 0x84u;
+constexpr std::uint32_t kGpsInstrPtrOff = 0x88u;
+constexpr std::uint32_t kGpsPointsOff = 0xA0u;
+constexpr std::uint32_t kGpsKindOff = 0x2F990u;
+constexpr std::uint32_t kGpsLengthOff = 0x2FA78u;
+constexpr std::uint8_t kGpsThroughPoints = 3u; // Race course through-points; skip for slot 1.
+constexpr std::uint32_t kGpsMaxPoints = 2559u;
+constexpr std::uint32_t kGpsMaxInstr = 64u;
+constexpr int kGpsWaypointSlot = 0;
+constexpr int kGpsMissionSlot = 1;
+// Slot 2 is RydeMe and intentionally ignored.
+
+// Verified GTA VI 1.0.2.1 GPS pending-route native (corroborated by natives.1.0.2.1.json & x3GPS).
+constexpr std::uint64_t kIsPendingRouteInGpsSlotNative = 0x985F76BAEAD4B959ull;
+
+constexpr float kGpsLookaheadM = 80.0f;
+constexpr float kGpsAheadTargetM = 480.0f;
+constexpr float kGpsTurnWindowM = 15.0f;
+constexpr float kGpsSharpScanM = 150.0f;
+constexpr float kGpsSharpMinDeg = 30.0f;
+constexpr std::size_t kGpsMaxOutPts = 24u;
+constexpr float kGpsWaypointMaxOffM = 250.0f;
+constexpr float kGpsMissionMaxOffM = 120.0f;
+constexpr int kGpsMaxTearHoldTicks = 3;
+
+// Verified GTA VI 1.0.2.1 road-lane natives (natives.1.0.2.1.json & x3GPS).
+constexpr std::uint64_t kGetNthClosestVehNodeIdWithHeadingNative = 0x58088992BEEB1557ull;
+constexpr std::uint64_t kGetVehNodePosNative = 0xDB211E0471728D00ull;
+constexpr float kRoadProbeMinIntervalSec = 0.25f; // ~4 Hz lane/offset query, 10 Hz event
+
+// Verified GTA VI 1.0.2.1 VEHICLE::_GET_LIGHTS_STATE hash & indicator channel hashes.
+constexpr std::uint64_t kGetLightsStateNative = 0x67AB7A0838693A63ull;
+constexpr std::uint32_t kLightIndicatorLeft = 0xE91D4563u;
+constexpr std::uint32_t kLightIndicatorRight = 0xF9C8D7FCu;
+
+// Verified GTA VI 1.0.2.1 vehicle dimension natives.
+constexpr std::uint64_t kGetEntityModelNative = 0x6DEF2C9A2589560Cull;
+constexpr std::uint64_t kGetModelDimensionsNative = 0x2FAB58182347222Aull;
+constexpr std::uint64_t kGetEntityLocalBBoxNative = 0x5BEB396E809C3855ull;
+
+constexpr float kDefaultHalfLenM = 2.4f;
+constexpr float kDefaultHalfWidM = 1.0f;
+constexpr int kMaxDimLookupsPerScan = 4;
+
+constexpr double kEmitIntervalSec = 0.10;   // 10 Hz radar & GPS
+constexpr double kMouseIntervalSec = 0.033; // ~30 Hz mouse state while panel open
+constexpr float kMaxRadiusM = 205.0f;
+constexpr float kMaxDzNearM = 3.8f;
+constexpr float kMaxDzFarM = 5.0f;
+constexpr float kMaxDzFarDistM = 60.0f;
+constexpr float kFar = 999.0f;
+
+constexpr float kMyLaneHalfW = 1.45f;
+constexpr float kBehindHalfW = 1.85f;
+constexpr float kSideInnerW = 1.35f;
+constexpr float kSideOuterW = 5.0f;
+constexpr float kOncomingOuterW = 4.45f; // Tighter than kSideOuterW so divided-highway median cars don't fake oncoming.
+
+constexpr std::size_t kMaxVisCars = 16u;
+constexpr float kVisMinFwdM = -4.0f;
+constexpr float kVisMaxFwdM = 65.0f;
+constexpr float kVisMaxAbsLatM = 10.5f;
+
+constexpr std::size_t kMinHostSize = offsetof(vise_host_api_v1, subscribe_event) + sizeof(void*);
+
+using ScriptHandleFn = void (*)(void* entity, std::uint64_t out[2], int kind);
+
+inline vise_str_view_t sv(const char* s) noexcept {
+    return vise_str_view_t{s, s ? std::strlen(s) : 0u};
+}
+
+inline void log_msg(const vise_host_api_v1* host, vise_log_level_t lvl, const char* msg) noexcept {
+    if (host && host->log) {
+        host->log(host->ctx, lvl, sv(msg));
+    }
+}
+
+inline float clean_f(float v) noexcept {
+    if (!std::isfinite(v)) return 0.0f;
+    return std::fabs(v) < 0.05f ? 0.0f : v;
+}
+
+class JsonBuf {
+public:
+    JsonBuf(char* buf, std::size_t cap) noexcept : buf_(buf), cap_(cap) {
+        if (cap_ > 0) buf_[0] = '\0';
+    }
+
+    bool append_lit(const char* s) noexcept {
+        const std::size_t n = std::strlen(s);
+        if (len_ + n >= cap_) return false;
+        std::memcpy(buf_ + len_, s, n);
+        len_ += n;
+        buf_[len_] = '\0';
+        return true;
+    }
+
+    bool appendf(const char* fmt, ...) noexcept {
+        if (len_ + 1u >= cap_) return false;
+        va_list ap;
+        va_start(ap, fmt);
+        const int n = std::vsnprintf(buf_ + len_, cap_ - len_, fmt, ap);
+        va_end(ap);
+        if (n < 0 || static_cast<std::size_t>(n) >= cap_ - len_) {
+            buf_[len_] = '\0';
+            return false;
+        }
+        len_ += static_cast<std::size_t>(n);
+        return true;
+    }
+
+    const char* data() const noexcept { return buf_; }
+    std::size_t size() const noexcept { return len_; }
+    std::size_t remaining() const noexcept { return cap_ > len_ ? (cap_ - len_ - 1u) : 0u; }
+
+private:
+    char* buf_ = nullptr;
+    std::size_t cap_ = 0;
+    std::size_t len_ = 0;
+};
+
+inline bool read_mem(std::uintptr_t addr, void* out, std::size_t len) noexcept {
+    if (addr < 0x10000u || len == 0) return false;
+    SIZE_T got = 0;
+    return ::ReadProcessMemory(::GetCurrentProcess(), reinterpret_cast<LPCVOID>(addr), out, len, &got) != FALSE &&
+           got == len;
+}
+
+template <typename T>
+inline bool read_val(std::uintptr_t addr, T& out) noexcept {
+    return read_mem(addr, &out, sizeof(T));
+}
+
+inline bool finite3(const float v[3], float limit) noexcept {
+    for (int i = 0; i < 3; ++i) {
+        if (!std::isfinite(v[i]) || std::fabs(v[i]) > limit) return false;
+    }
+    return true;
+}
+
+inline bool unpack_position(std::uintptr_t entity, float out[3]) noexcept {
+    std::uint32_t raw[4] = {};
+    if (!read_mem(entity + kEntityPositionOff, raw, sizeof(raw))) return false;
+    float f[3] = {};
+    std::memcpy(f, raw, sizeof(f));
+    const auto cell_x = static_cast<std::int16_t>(raw[3] & 0xFFFFu);
+    const auto cell_y = static_cast<std::int16_t>(raw[3] >> 16);
+    out[0] = f[0] + static_cast<float>(cell_x) * 32.0f;
+    out[1] = f[1] + static_cast<float>(cell_y) * 32.0f;
+    out[2] = f[2];
+    return finite3(out, 80000.0f);
+}
+
+inline bool read_basis_2d(std::uintptr_t entity, float right2[2], float fwd2[2], float& out_fwd_slope) noexcept {
+    float r[3] = {}, f[3] = {};
+    if (!read_mem(entity + kEntityRightOff, r, sizeof(r)) || !read_mem(entity + kEntityForwardOff, f, sizeof(f)))
+        return false;
+    if (!finite3(r, 2.0f) || !finite3(f, 2.0f)) return false;
+    const float rl = std::sqrt(r[0] * r[0] + r[1] * r[1]);
+    const float fl = std::sqrt(f[0] * f[0] + f[1] * f[1]);
+    if (rl < 0.05f || fl < 0.05f) return false;
+    right2[0] = r[0] / rl;
+    right2[1] = r[1] / rl;
+    fwd2[0] = f[0] / fl;
+    fwd2[1] = f[1] / fl;
+    out_fwd_slope = std::clamp(f[2] / fl, -0.55f, 0.55f);
+    return true;
+}
+
+inline bool read_fwd_2d(std::uintptr_t entity, float fwd2[2]) noexcept {
+    float f[3] = {};
+    if (!read_mem(entity + kEntityForwardOff, f, sizeof(f)) || !finite3(f, 2.0f)) return false;
+    const float fl = std::sqrt(f[0] * f[0] + f[1] * f[1]);
+    if (fl < 0.05f) return false;
+    fwd2[0] = f[0] / fl;
+    fwd2[1] = f[1] / fl;
+    return true;
+}
+
+inline bool slot_used(std::uint32_t flag, std::uint32_t mask) noexcept {
+    return mask != 0u ? (flag & mask) == mask : flag != 0u;
+}
+
+inline std::uint64_t hash_mix_u32(std::uint64_t h, std::uint32_t v) noexcept {
+    return (h ^ v) * 1099511628211ull;
+}
+
+inline std::uint64_t hash_mix_f32(std::uint64_t h, float v) noexcept {
+    std::uint32_t u = 0;
+    std::memcpy(&u, &v, sizeof(u));
+    return hash_mix_u32(h, u);
+}
+
+struct PoolInfo {
+    std::uintptr_t storage = 0;
+    std::uintptr_t flags = 0;
+    std::uint32_t size = 0;
+    std::uint32_t count = 0;
+    std::uint32_t mask = 0;
+};
+
+bool read_pool(std::uintptr_t base, std::uint32_t rva, PoolInfo& out) noexcept {
+    std::uintptr_t at = 0;
+    if (!read_val(base + rva, at) || at < 0x10000u) return false;
+    std::uint8_t head[0x34] = {};
+    if (!read_mem(at, head, sizeof(head))) return false;
+    std::memcpy(&out.storage, head + 0x00, 8);
+    std::memcpy(&out.size, head + 0x08, 4);
+    std::memcpy(&out.count, head + 0x0C, 4);
+    std::memcpy(&out.flags, head + 0x28, 8);
+    std::memcpy(&out.mask, head + 0x30, 4);
+    return out.storage >= 0x10000u && out.flags >= 0x10000u && out.size >= 64u && out.size <= 32768u &&
+           out.count > 0u && out.count <= 32768u;
+}
+
+struct TrackedVeh {
+    std::uint32_t id = 0;
+    std::uintptr_t ent = 0;
+    float x = 0.0f, y = 0.0f, z = 0.0f;
+    float speed = -1.0f;
+    std::uint32_t samples = 0;
+    std::uint64_t stamp = 0;
+};
+
+struct VehDims {
+    std::uintptr_t ent = 0;
+    float half_len = kDefaultHalfLenM;
+    float half_wid = kDefaultHalfWidM;
+    bool real = false;
+    std::uint64_t stamp = 0;
+};
+
+struct VisCar {
+    float fwd = 0.0f;
+    float lat = 0.0f;
+    float hw = 1.0f;
+    int dir = 0;
+    int is_lead = 0;
+    int blk = 0;
+    std::uintptr_t ent = 0;
+};
+
+struct Vec3 {
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+};
+
+struct Vec2 {
+    float fwd = 0.0f;
+    float lat = 0.0f;
+};
+
+struct GpsInstrEntry {
+    std::uint32_t idx = 0;
+    std::uint32_t type = 0;
+    std::uint32_t code = 0;
+    std::uint32_t side = 0;
+};
+
+struct GpsCache {
+    bool valid = false;
+    bool instr_ok = false;
+    int slot = -1;
+    bool reversed = false;
+    std::uint32_t raw_count = 0;
+    std::uint64_t geom_sig = 0;
+    std::uint64_t instr_sig = 0;
+    std::uintptr_t slots_ptr = 0;
+    std::uint64_t slots_stamp = 0;
+    int tear_hold = 0;
+    bool logged_bad_mgr = false;
+    bool sent_exit_clear = false;
+    float total_len = 0.0f;
+    std::vector<float> raw_buf;
+    std::vector<Vec3> pts;
+    std::vector<float> cum_s;
+    std::vector<float> ord_s_for_raw;
+    std::vector<GpsInstrEntry> instrs;
+    std::vector<Vec3> local_cands;
+};
+
+struct State {
+    const vise_host_api_v1* host = nullptr;
+    vise_handle_t tick_handle{};
+    vise_handle_t cmd_ev_handle{};
+    std::uintptr_t base = 0;
+    ScriptHandleFn script_handle_fn = nullptr;
+    bool has_natives = false;
+    bool ready = false;
+    bool logged_bad_build = false;
+    bool logged_in_veh = false;
+    bool dims_ok = false;
+    int dims_fails = 0;
+    double emit_acc = 0.0;
+    double mouse_acc = 0.0;
+    double road_acc = 1.0;
+    std::uint64_t frame_stamp = 0;
+    bool panel_open = false;
+    bool prev_lmb = false;
+    std::unordered_map<std::uint32_t, TrackedVeh> prev;
+    std::unordered_map<std::uint32_t, VehDims> ent_dims;
+    std::unordered_map<std::uint64_t, VehDims> model_dims;
+    std::vector<std::uint32_t> flags_buf;
+    int road_my_lanes = 2;
+    int road_lanes_cand = 2;
+    int road_lanes_streak = 0;
+    float road_ego_lat = 0.0f;
+    bool road_ego_lat_ok = false;
+    bool road_probe_logged = false;
+    float road_last_x = 0.0f;
+    float road_last_y = 0.0f;
+    bool road_has_last = false;
+    GpsCache gps{};
+    GpsCache gps_stage{};
+};
+
+State g_state{};
+
+void emit_gps_inactive(bool pending = false) noexcept {
+    if (!g_state.host || !g_state.host->emit_event) return;
+    char buf[224] = {};
+    const int n = std::snprintf(
+        buf, sizeof(buf),
+        "{\"ok\":true,\"active\":false,\"slot\":-1,\"pending\":%s,\"instr_ok\":false,"
+        "\"rem_m\":0.0,\"dx\":0.0,\"dy\":0.0,\"dz\":0.0,\"off_m\":0.0,"
+        "\"turn\":null,\"sharp\":null,\"ahead\":null,\"pts\":[]}",
+        pending ? "true" : "false");
+    if (n > 0 && static_cast<std::size_t>(n) < sizeof(buf)) {
+        g_state.host->emit_event(g_state.host->ctx, sv("fsd:gps"),
+                                 vise_str_view_t{buf, static_cast<std::size_t>(n)}, VISE_EVENT_EMIT_NONE);
+    }
+}
+
+bool query_gps_slot_pending(int slot_idx) noexcept {
+    if (!g_state.host || !g_state.has_natives) return false;
+    vise_native_ctx_v1 ctx{};
+    ctx.size = sizeof(ctx);
+    ctx.arg_count = 1u;
+    ctx.args[0] = static_cast<std::uint64_t>(static_cast<std::uint32_t>(slot_idx));
+    if (g_state.host->invoke_native(g_state.host->ctx, kIsPendingRouteInGpsSlotNative, &ctx) != VISE_OK) {
+        return false;
+    }
+    return ctx.return_count >= 1u && (ctx.returns[0] & 0xFFu) != 0u;
+}
+
+bool resolve_game_image(const vise_host_api_v1* host, std::uintptr_t& out_base) noexcept {
+    if (!host || !host->target_image) return false;
+    vise_target_image_info_v1 img{};
+    img.size = sizeof(img);
+    if (host->target_image(host->ctx, &img) != VISE_OK || img.base_address < 0x10000u) return false;
+
+    const bool has_build = (img.build.data != nullptr && img.build.len > 0u);
+    const bool has_ts = (img.coff_timestamp != 0u);
+    const bool has_sz = (img.image_size != 0u);
+
+    const bool build_ok = !has_build || (img.build.len == 7u && std::memcmp(img.build.data, "1.0.2.1", 7) == 0);
+    const bool ts_ok = !has_ts || img.coff_timestamp == kExpectedCoffTimestamp;
+    const bool sz_ok = !has_sz || img.image_size == kExpectedImageSize;
+
+    if ((!has_build && !has_ts && !has_sz) || !build_ok || !ts_ok || !sz_ok) {
+        if (!g_state.logged_bad_build) {
+            g_state.logged_bad_build = true;
+            char msg[192] = {};
+            std::snprintf(msg, sizeof(msg),
+                          "fsd-radar: unsupported game build (expected 1.0.2.1, ts=0x%08X, sz=0x%llX); idle",
+                          img.coff_timestamp, static_cast<unsigned long long>(img.image_size));
+            log_msg(host, VISE_LOG_WARN, msg);
+        }
+        return false;
+    }
+
+    out_base = static_cast<std::uintptr_t>(img.base_address);
+    std::uint8_t got[sizeof(kScriptHandlePrologue)] = {};
+    if (read_mem(out_base + kScriptHandleRva, got, sizeof(got)) &&
+        std::memcmp(got, kScriptHandlePrologue, sizeof(got)) == 0) {
+        g_state.script_handle_fn = reinterpret_cast<ScriptHandleFn>(out_base + kScriptHandleRva);
+    } else {
+        g_state.script_handle_fn = nullptr;
+    }
+    int32_t nat_cap = 0;
+    g_state.has_natives = host->invoke_native != nullptr && host->query_capability != nullptr &&
+                          host->query_capability(host->ctx, sv("natives"), &nat_cap) == VISE_OK && nat_cap != 0;
+    return true;
+}
+
+int read_npc_blinker(std::uintptr_t ent) noexcept {
+    if (!g_state.host || !g_state.has_natives || !g_state.script_handle_fn || ent < 0x10000u) return 0;
+    std::uint64_t handle[2] = {0u, 0u};
+    g_state.script_handle_fn(reinterpret_cast<void*>(ent), handle, 2);
+    if (handle[0] == 0u && handle[1] == 0u) return 0;
+    auto query_channel = [&](std::uint32_t light_hash) noexcept -> bool {
+        vise_native_ctx_v1 ctx{};
+        ctx.size = sizeof(ctx);
+        ctx.arg_count = 3u;
+        ctx.args[0] = handle[0];
+        ctx.args[1] = handle[1];
+        ctx.args[2] = static_cast<std::uint64_t>(light_hash);
+        if (g_state.host->invoke_native(g_state.host->ctx, kGetLightsStateNative, &ctx) != VISE_OK) return false;
+        return ctx.return_count >= 1u && (ctx.returns[0] & 0xFFu) != 0u;
+    };
+    const bool left_on = query_channel(kLightIndicatorLeft);
+    const bool right_on = query_channel(kLightIndicatorRight);
+    if (left_on && !right_on) return 1;
+    if (right_on && !left_on) return -1;
+    return 0;
+}
+
+bool valid_dims(const float mn[3], const float mx[3], float& out_hl, float& out_hw) noexcept {
+    const float w = mx[0] - mn[0];
+    const float l = mx[1] - mn[1];
+    const float h = mx[2] - mn[2];
+    if (!std::isfinite(w) || !std::isfinite(l) || !std::isfinite(h)) return false;
+    if (w < 0.3f || w > 12.0f || l < 0.5f || l > 35.0f || h < 0.3f || h > 20.0f) return false;
+    out_hw = std::clamp(std::max(std::fabs(mn[0]), std::fabs(mx[0])), 0.35f, 4.5f);
+    out_hl = std::clamp(std::max(std::fabs(mn[1]), std::fabs(mx[1])), 0.6f, 16.0f);
+    return true;
+}
+
+VehDims get_vehicle_dims(std::uint32_t eid, std::uintptr_t ent, int& lookups_left) noexcept {
+    auto it = g_state.ent_dims.find(eid);
+    if (it != g_state.ent_dims.end() && it->second.ent == ent) {
+        it->second.stamp = g_state.frame_stamp;
+        return it->second;
+    }
+    VehDims fallback{ent, kDefaultHalfLenM, kDefaultHalfWidM, false, g_state.frame_stamp};
+    if (!g_state.host || !g_state.has_natives || !g_state.script_handle_fn || ent < 0x10000u ||
+        lookups_left <= 0 || g_state.dims_fails >= 12) {
+        return fallback;
+    }
+    --lookups_left;
+    std::uint64_t handle[2] = {0u, 0u};
+    g_state.script_handle_fn(reinterpret_cast<void*>(ent), handle, 2);
+    if (handle[0] == 0u && handle[1] == 0u) return fallback;
+
+    std::uint64_t model_hash = 0u;
+    {
+        vise_native_ctx_v1 mctx{};
+        mctx.size = sizeof(mctx);
+        mctx.arg_count = 2u;
+        mctx.args[0] = handle[0];
+        mctx.args[1] = handle[1];
+        if (g_state.host->invoke_native(g_state.host->ctx, kGetEntityModelNative, &mctx) == VISE_OK &&
+            mctx.return_count >= 1u) {
+            model_hash = mctx.returns[0];
+        }
+    }
+    if (model_hash != 0u) {
+        auto mit = g_state.model_dims.find(model_hash);
+        if (mit != g_state.model_dims.end()) {
+            VehDims d = mit->second;
+            d.ent = ent;
+            d.stamp = g_state.frame_stamp;
+            g_state.ent_dims[eid] = d;
+            return d;
+        }
+    }
+
+    float hl = 0.0f, hw = 0.0f;
+    bool got = false;
+    if (model_hash != 0u) {
+        alignas(16) float mn[8] = {}, mx[8] = {};
+        vise_native_ctx_v1 dctx{};
+        dctx.size = sizeof(dctx);
+        dctx.arg_count = 3u;
+        dctx.args[0] = model_hash;
+        dctx.args[1] = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(mn));
+        dctx.args[2] = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(mx));
+        if (g_state.host->invoke_native(g_state.host->ctx, kGetModelDimensionsNative, &dctx) == VISE_OK &&
+            valid_dims(mn, mx, hl, hw)) {
+            got = true;
+        }
+    }
+    if (!got) {
+        alignas(16) float mn[8] = {}, mx[8] = {};
+        vise_native_ctx_v1 bctx{};
+        bctx.size = sizeof(bctx);
+        bctx.arg_count = 4u;
+        bctx.args[0] = handle[0];
+        bctx.args[1] = handle[1];
+        bctx.args[2] = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(mn));
+        bctx.args[3] = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(mx));
+        if (g_state.host->invoke_native(g_state.host->ctx, kGetEntityLocalBBoxNative, &bctx) == VISE_OK &&
+            valid_dims(mn, mx, hl, hw)) {
+            got = true;
+        }
+    }
+    if (got) {
+        g_state.dims_ok = true;
+        g_state.dims_fails = 0;
+        VehDims d{ent, hl, hw, true, g_state.frame_stamp};
+        g_state.ent_dims[eid] = d;
+        if (model_hash != 0u) g_state.model_dims[model_hash] = d;
+        return d;
+    }
+    ++g_state.dims_fails;
+    g_state.ent_dims[eid] = fallback;
+    return fallback;
+}
+
+float update_speed(std::uint32_t id, std::uintptr_t ent, const float pos[3], float dt) noexcept {
+    auto it = g_state.prev.find(id);
+    if (it == g_state.prev.end() || it->second.id != id || it->second.ent != ent) {
+        g_state.prev[id] = TrackedVeh{id, ent, pos[0], pos[1], pos[2], -1.0f, 1u, g_state.frame_stamp};
+        return -1.0f;
+    }
+    // Pause / hitch guard: hold previous speed instead of dividing by a huge dt or dipping to 0.
+    if (dt < 0.01f || dt > 0.35f) {
+        const float dx = pos[0] - it->second.x;
+        const float dy = pos[1] - it->second.y;
+        const float dz = pos[2] - it->second.z;
+        const float moved = std::sqrt(dx * dx + dy * dy + dz * dz);
+        it->second.x = pos[0];
+        it->second.y = pos[1];
+        it->second.z = pos[2];
+        it->second.stamp = g_state.frame_stamp;
+        if (moved > 25.0f) {
+            it->second.speed = -1.0f;
+            it->second.samples = 1u;
+            return -1.0f;
+        }
+        return it->second.speed;
+    }
+    const float dx = pos[0] - it->second.x;
+    const float dy = pos[1] - it->second.y;
+    const float dz = pos[2] - it->second.z;
+    const float raw_spd = std::sqrt(dx * dx + dy * dy + dz * dz) / dt;
+    float next_spd = it->second.speed;
+    if (std::isfinite(raw_spd) && raw_spd >= 0.0f && raw_spd <= 140.0f) {
+        next_spd = (it->second.samples < 2u || next_spd < 0.0f)
+                       ? raw_spd
+                       : (it->second.speed * 0.45f + raw_spd * 0.55f);
+    }
+    it->second.x = pos[0];
+    it->second.y = pos[1];
+    it->second.z = pos[2];
+    it->second.speed = next_spd;
+    it->second.samples = std::min<std::uint32_t>(it->second.samples + 1u, 100u);
+    it->second.stamp = g_state.frame_stamp;
+    return next_spd;
+}
+
+inline float dist2d(const Vec3& a, const Vec3& b) noexcept {
+    return std::hypot(a.x - b.x, a.y - b.y);
+}
+
+inline float dist2d_raw(const float a[3], const float b[3]) noexcept {
+    return std::hypot(a[0] - b[0], a[1] - b[1]);
+}
+
+inline float dist3d(const Vec3& a, const Vec3& b) noexcept {
+    const float dx = a.x - b.x;
+    const float dy = a.y - b.y;
+    const float dz = a.z - b.z;
+    return std::sqrt(dx * dx + dy * dy + dz * dz);
+}
+
+std::uintptr_t resolve_gps_slots() noexcept {
+    if (g_state.gps.slots_ptr >= 0x10000u && (g_state.frame_stamp - g_state.gps.slots_stamp) < 10u) {
+        return g_state.gps.slots_ptr;
+    }
+    g_state.gps.slots_stamp = g_state.frame_stamp;
+    std::uintptr_t mgr = 0;
+    if (!read_val(g_state.base + kGpsMgrPtrRva, mgr) || mgr < 0x10000u) {
+        g_state.gps.slots_ptr = 0;
+        return 0;
+    }
+    if (mgr != g_state.base + kGpsManagerRva) {
+        if (!g_state.gps.logged_bad_mgr) {
+            g_state.gps.logged_bad_mgr = true;
+            char msg[160] = {};
+            std::snprintf(msg, sizeof(msg),
+                          "fsd-radar: unexpected GPS manager ptr 0x%llX (expected 0x%llX); GPS disabled",
+                          static_cast<unsigned long long>(mgr),
+                          static_cast<unsigned long long>(g_state.base + kGpsManagerRva));
+            log_msg(g_state.host, VISE_LOG_WARN, msg);
+        }
+        g_state.gps.slots_ptr = 0;
+        return 0;
+    }
+    std::uintptr_t slots = 0;
+    if (!read_val(mgr + kGpsSlotsOff, slots) || slots < 0x10000u) {
+        g_state.gps.slots_ptr = 0;
+        return 0;
+    }
+    g_state.gps.slots_ptr = slots;
+    return slots;
+}
+
+bool project_car_on_route(const std::vector<Vec3>& pts, const std::vector<float>& cum_s,
+                          const Vec3& car, float& out_s, float& out_off_m) noexcept {
+    const std::size_t n = pts.size();
+    if (n < 2u || cum_s.size() != n) return false;
+
+    float best_d2_z = std::numeric_limits<float>::infinity();
+    float best_s_z = 0.0f;
+    float best_d2_any = std::numeric_limits<float>::infinity();
+    float best_s_any = 0.0f;
+
+    for (std::size_t i = 0; i + 1u < n; ++i) {
+        const Vec3& a = pts[i];
+        const Vec3& b = pts[i + 1u];
+        const float ex = b.x - a.x;
+        const float ey = b.y - a.y;
+        const float len2 = ex * ex + ey * ey;
+        float t = len2 > 1e-6f ? ((car.x - a.x) * ex + (car.y - a.y) * ey) / len2 : 0.0f;
+        t = std::clamp(t, 0.0f, 1.0f);
+        const float px = a.x + ex * t;
+        const float py = a.y + ey * t;
+        const float pz = a.z + (b.z - a.z) * t;
+        const float dx = px - car.x;
+        const float dy = py - car.y;
+        const float d2 = dx * dx + dy * dy;
+        const float seg_s = cum_s[i] + (cum_s[i + 1u] - cum_s[i]) * t;
+        if (d2 < best_d2_any) {
+            best_d2_any = d2;
+            best_s_any = seg_s;
+        }
+        if (std::fabs(pz - car.z) <= 6.0f && d2 < best_d2_z) {
+            best_d2_z = d2;
+            best_s_z = seg_s;
+        }
+    }
+
+    if (std::isfinite(best_d2_z)) {
+        out_s = best_s_z;
+        out_off_m = std::sqrt(best_d2_z);
+    } else {
+        out_s = best_s_any;
+        out_off_m = std::sqrt(best_d2_any);
+    }
+    return true;
+}
+
+Vec3 interp_route(const std::vector<Vec3>& pts, const std::vector<float>& cum_s, float s) noexcept {
+    if (pts.empty()) return Vec3{};
+    if (s <= 0.0f || pts.size() == 1u) return pts.front();
+    if (s >= cum_s.back()) return pts.back();
+    auto it = std::upper_bound(cum_s.begin() + 1, cum_s.end() - 1, s);
+    const std::size_t idx = static_cast<std::size_t>(it - cum_s.begin()) - 1u;
+    const float seg = cum_s[idx + 1u] - cum_s[idx];
+    const float t = seg > 0.001f ? std::clamp((s - cum_s[idx]) / seg, 0.0f, 1.0f) : 0.0f;
+    const Vec3& a = pts[idx];
+    const Vec3& b = pts[idx + 1u];
+    return Vec3{a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t};
+}
+
+void build_ordered_route(GpsCache& gps, std::uint32_t count, const Vec3& car, const float my_fwd[2]) noexcept {
+    const float* raw = gps.raw_buf.data();
+    const float first[3] = {raw[0], raw[1], raw[2]};
+    const float last[3] = {raw[static_cast<std::size_t>(count - 1u) * 4u],
+                           raw[static_cast<std::size_t>(count - 1u) * 4u + 1u],
+                           raw[static_cast<std::size_t>(count - 1u) * 4u + 2u]};
+    const float d_front = dist2d_raw(first, &car.x);
+    const float d_back = dist2d_raw(last, &car.x);
+
+    bool backwards = false;
+    if (std::fabs(d_front - d_back) > 15.0f) {
+        backwards = (d_back < d_front);
+    } else if (count >= 2u) {
+        // Loop / equidistant ends: pick the end whose outgoing tangent aligns better with car heading.
+        const float fx = raw[4] - raw[0];
+        const float fy = raw[5] - raw[1];
+        const float fl = std::hypot(fx, fy);
+        const std::size_t bi = static_cast<std::size_t>(count - 1u) * 4u;
+        const std::size_t pi = static_cast<std::size_t>(count - 2u) * 4u;
+        const float bx = raw[pi] - raw[bi];
+        const float by = raw[pi + 1u] - raw[bi + 1u];
+        const float bl = std::hypot(bx, by);
+        const float df = fl > 0.05f ? (fx * my_fwd[0] + fy * my_fwd[1]) / fl : -1.0f;
+        const float db = bl > 0.05f ? (bx * my_fwd[0] + by * my_fwd[1]) / bl : -1.0f;
+        backwards = (db > df);
+    }
+
+    gps.reversed = backwards;
+    gps.raw_count = count;
+    gps.pts.clear();
+    gps.cum_s.clear();
+    gps.pts.reserve(count);
+    gps.cum_s.reserve(count);
+    gps.ord_s_for_raw.assign(count, 0.0f);
+
+    float acc_s = 0.0f;
+    for (std::uint32_t k = 0; k < count; ++k) {
+        const std::uint32_t ridx = backwards ? (count - 1u - k) : k;
+        const std::size_t off = static_cast<std::size_t>(ridx) * 4u;
+        const Vec3 q{raw[off], raw[off + 1u], raw[off + 2u]};
+        if (!gps.pts.empty()) {
+            const float step_2d = dist2d(gps.pts.back(), q);
+            if (step_2d < 0.05f) {
+                gps.ord_s_for_raw[ridx] = acc_s;
+                continue;
+            }
+            acc_s += dist3d(gps.pts.back(), q);
+        }
+        gps.pts.push_back(q);
+        gps.cum_s.push_back(acc_s);
+        gps.ord_s_for_raw[ridx] = acc_s;
+    }
+    gps.total_len = gps.cum_s.empty() ? 0.0f : gps.cum_s.back();
+}
+
+void read_gps_instructions(std::uintptr_t slot_addr, GpsCache& gps, std::uint32_t raw_count) noexcept {
+    std::uint32_t cap = 0, live = 0;
+    std::uintptr_t ptr = 0;
+    if (!read_val(slot_addr + kGpsInstrCapOff, cap) || !read_val(slot_addr + kGpsInstrLiveOff, live) ||
+        !read_val(slot_addr + kGpsInstrPtrOff, ptr) || cap > kGpsMaxInstr || live > cap ||
+        (live > 0u && ptr < 0x10000u)) {
+        gps.instrs.clear();
+        gps.instr_sig = 0;
+        gps.instr_ok = false;
+        return;
+    }
+    std::uint64_t isig = 1469598103934665603ull;
+    isig = hash_mix_u32(isig, cap);
+    isig = hash_mix_u32(isig, live);
+    isig = hash_mix_u32(isig, static_cast<std::uint32_t>(ptr & 0xFFFFFFFFu));
+    isig = hash_mix_u32(isig, static_cast<std::uint32_t>(ptr >> 32));
+    if (live == 0u) {
+        gps.instrs.clear();
+        gps.instr_sig = isig;
+        gps.instr_ok = true;
+        return;
+    }
+    std::uint32_t raw_i[kGpsMaxInstr * 4u] = {};
+    if (!read_mem(ptr, raw_i, static_cast<std::size_t>(live) * 16u)) {
+        gps.instrs.clear();
+        gps.instr_sig = 0;
+        gps.instr_ok = false;
+        return;
+    }
+    for (std::uint32_t i = 0; i < live; ++i) {
+        isig = hash_mix_u32(isig, raw_i[i * 4u]);
+        isig = hash_mix_u32(isig, raw_i[i * 4u + 1u]);
+        isig = hash_mix_u32(isig, raw_i[i * 4u + 2u]);
+        isig = hash_mix_u32(isig, raw_i[i * 4u + 3u]);
+    }
+    gps.instr_ok = true;
+    if (isig == gps.instr_sig && !gps.instrs.empty()) return;
+    gps.instr_sig = isig;
+    gps.instrs.clear();
+    gps.instrs.reserve(live);
+    for (std::uint32_t i = 0; i < live; ++i) {
+        const std::uint32_t idx = raw_i[i * 4u];
+        const std::uint32_t type = raw_i[i * 4u + 1u];
+        const std::uint32_t code = raw_i[i * 4u + 2u];
+        const std::uint32_t side = raw_i[i * 4u + 3u];
+        if (idx >= raw_count) continue;
+        gps.instrs.push_back(GpsInstrEntry{idx, type, code, side});
+    }
+}
+
+inline bool heading_2d_at(const GpsCache& gps, float s, float out[2]) noexcept {
+    const float a_s = std::max(0.0f, s - 1.5f);
+    const float b_s = std::min(gps.total_len, s + 1.5f);
+    if (b_s - a_s < 0.5f) return false;
+    const Vec3 a = interp_route(gps.pts, gps.cum_s, a_s);
+    const Vec3 b = interp_route(gps.pts, gps.cum_s, b_s);
+    const float dx = b.x - a.x;
+    const float dy = b.y - a.y;
+    const float len = std::hypot(dx, dy);
+    if (len < 0.25f) return false;
+    out[0] = dx / len;
+    out[1] = dy / len;
+    return true;
+}
+
+inline float signed_turn_rad(const float h1[2], const float h2[2]) noexcept {
+    const float cross = h1[0] * h2[1] - h1[1] * h2[0];
+    const float dot = h1[0] * h2[0] + h1[1] * h2[1];
+    return std::atan2(cross, dot);
+}
+
+// Local heading change across [s - window_m, s + window_m] (degrees, + left / - right).
+// Steps through the stretch so hairpins/U-turns accumulate cleanly instead of flipping sign.
+bool local_turn_angle_deg(const GpsCache& gps, float s, float window_m, float& out_deg) noexcept {
+    if (gps.pts.size() < 2u || gps.total_len < 6.0f) return false;
+    const float b0 = std::max(0.0f, s - window_m);
+    const float a1 = std::min(gps.total_len, s + window_m);
+    if (s - b0 < 3.0f || a1 - s < 3.0f) return false;
+    float prev[2] = {};
+    if (!heading_2d_at(gps, b0, prev)) return false;
+    float total = 0.0f;
+    for (float x = b0 + 3.0f; x < a1; x += 3.0f) {
+        float h[2] = {};
+        if (!heading_2d_at(gps, x, h)) continue;
+        total += signed_turn_rad(prev, h);
+        prev[0] = h[0];
+        prev[1] = h[1];
+    }
+    float end_h[2] = {};
+    if (heading_2d_at(gps, a1, end_h)) {
+        total += signed_turn_rad(prev, end_h);
+    }
+    constexpr float kRadToDeg = 57.29577951308232f;
+    out_deg = total * kRadToDeg;
+    return std::isfinite(out_deg);
+}
+
+struct SharpBend {
+    bool found = false;
+    int dir = 0; // +1 left, -1 right
+    float ang = 0.0f;
+    float dist_m = 0.0f;
+};
+
+SharpBend find_first_sharp_bend(const GpsCache& gps, float car_s) noexcept {
+    SharpBend best{};
+    const float scan_from = std::max(0.0f, car_s + 2.0f);
+    const float scan_to = std::min(gps.total_len, car_s + kGpsSharpScanM);
+    bool in_bend = false;
+    int cur_dir = 0;
+    float start_s = 0.0f;
+    float last_s = 0.0f;
+    float peak_ang = 0.0f;
+
+    for (float s = scan_from; s <= scan_to; s += 2.0f) {
+        float deg = 0.0f;
+        const bool ok = local_turn_angle_deg(gps, s, kGpsTurnWindowM, deg);
+        const bool is_sharp = ok && std::fabs(deg) >= kGpsSharpMinDeg;
+        const int d = deg >= 0.0f ? 1 : -1;
+        if (in_bend && (!is_sharp || d != cur_dir)) {
+            best.found = true;
+            best.dir = cur_dir;
+            best.ang = peak_ang;
+            best.dist_m = std::max(0.0f, (start_s + last_s) * 0.5f - car_s);
+            return best;
+        }
+        if (is_sharp) {
+            if (!in_bend) {
+                in_bend = true;
+                cur_dir = d;
+                start_s = s;
+                peak_ang = std::fabs(deg);
+            } else if (std::fabs(deg) > peak_ang) {
+                peak_ang = std::fabs(deg);
+            }
+            last_s = s;
+        }
+    }
+    if (in_bend) {
+        best.found = true;
+        best.dir = cur_dir;
+        best.ang = peak_ang;
+        best.dist_m = std::max(0.0f, (start_s + last_s) * 0.5f - car_s);
+    }
+    return best;
+}
+
+enum class SlotReadResult {
+    Empty,
+    Tear,
+    Ready,
+};
+
+SlotReadResult try_load_gps_slot(std::uintptr_t slot_addr, int slot_idx, const Vec3& car,
+                                 const float my_fwd[2], GpsCache& gps,
+                                 float& out_car_s, float& out_off_m) noexcept {
+    if (slot_idx == kGpsMissionSlot) {
+        std::uint8_t kind = 0;
+        if (!read_val(slot_addr + kGpsKindOff, kind) || kind == kGpsThroughPoints) {
+            return SlotReadResult::Empty;
+        }
+    }
+
+    std::uint32_t count = 0;
+    if (!read_val(slot_addr + kGpsCountOff, count)) return SlotReadResult::Empty;
+    if (count < 2u || count > kGpsMaxPoints) return SlotReadResult::Empty;
+
+    float slot_len = 0.0f;
+    read_val(slot_addr + kGpsLengthOff, slot_len);
+    if (!std::isfinite(slot_len) || slot_len < 0.0f || slot_len > 200000.0f) {
+        slot_len = 0.0f;
+    }
+
+    // Fast signature check (~64 bytes read) to skip copying the full point buffer when unchanged.
+    float p_first[4] = {}, p_mid[4] = {}, p_last[4] = {};
+    const std::uint32_t mid_idx = count / 2u;
+    if (!read_mem(slot_addr + kGpsPointsOff, p_first, 16u) ||
+        !read_mem(slot_addr + kGpsPointsOff + static_cast<std::size_t>(mid_idx) * 16u, p_mid, 16u) ||
+        !read_mem(slot_addr + kGpsPointsOff + static_cast<std::size_t>(count - 1u) * 16u, p_last, 16u)) {
+        return SlotReadResult::Tear;
+    }
+    if (!finite3(p_first, 80000.0f) || !finite3(p_mid, 80000.0f) || !finite3(p_last, 80000.0f)) {
+        return SlotReadResult::Tear;
+    }
+
+    std::uint64_t sig = 1469598103934665603ull;
+    sig = hash_mix_u32(sig, static_cast<std::uint32_t>(slot_idx));
+    sig = hash_mix_u32(sig, count);
+    sig = hash_mix_f32(sig, slot_len);
+    sig = hash_mix_f32(sig, p_first[0]);
+    sig = hash_mix_f32(sig, p_first[1]);
+    sig = hash_mix_f32(sig, p_mid[0]);
+    sig = hash_mix_f32(sig, p_mid[1]);
+    sig = hash_mix_f32(sig, p_last[0]);
+    sig = hash_mix_f32(sig, p_last[1]);
+
+    const float max_off = (slot_idx == kGpsWaypointSlot) ? kGpsWaypointMaxOffM : kGpsMissionMaxOffM;
+    const bool cache_hit = (gps.valid && gps.slot == slot_idx && gps.geom_sig == sig && gps.pts.size() >= 2u);
+    if (!cache_hit) {
+        GpsCache& stage = g_state.gps_stage;
+        stage.raw_buf.resize(static_cast<std::size_t>(count) * 4u);
+        if (!read_mem(slot_addr + kGpsPointsOff, stage.raw_buf.data(), stage.raw_buf.size() * sizeof(float))) {
+            return SlotReadResult::Tear;
+        }
+        for (std::uint32_t i = 0; i < count; ++i) {
+            const float* p = &stage.raw_buf[static_cast<std::size_t>(i) * 4u];
+            if (!finite3(p, 80000.0f) || std::fabs(p[2]) > 10000.0f) {
+                return SlotReadResult::Tear;
+            }
+        }
+        build_ordered_route(stage, count, car, my_fwd);
+        if (stage.pts.size() < 2u || stage.total_len < 2.0f) {
+            return SlotReadResult::Empty;
+        }
+        float stage_s = 0.0f, stage_off_m = kFar;
+        if (!project_car_on_route(stage.pts, stage.cum_s, car, stage_s, stage_off_m) || stage_off_m > max_off) {
+            return SlotReadResult::Empty;
+        }
+        // Commit validated staging route into active cache (O(1) buffer swaps, never clobbers on reject).
+        gps.raw_buf.swap(stage.raw_buf);
+        gps.pts.swap(stage.pts);
+        gps.cum_s.swap(stage.cum_s);
+        gps.ord_s_for_raw.swap(stage.ord_s_for_raw);
+        gps.reversed = stage.reversed;
+        gps.raw_count = stage.raw_count;
+        gps.total_len = stage.total_len;
+        gps.valid = true;
+        gps.instr_ok = false;
+        gps.slot = slot_idx;
+        gps.geom_sig = sig;
+        gps.instr_sig = 0;
+        gps.instrs.clear();
+
+        read_gps_instructions(slot_addr, gps, gps.raw_count);
+        out_car_s = stage_s;
+        out_off_m = stage_off_m;
+        return SlotReadResult::Ready;
+    }
+
+    float car_s = 0.0f, off_m = kFar;
+    if (!project_car_on_route(gps.pts, gps.cum_s, car, car_s, off_m) || off_m > max_off) {
+        return SlotReadResult::Empty;
+    }
+
+    read_gps_instructions(slot_addr, gps, gps.raw_count);
+    out_car_s = car_s;
+    out_off_m = off_m;
+    return SlotReadResult::Ready;
+}
+
+void sample_local_route(const GpsCache& gps, float car_s, const Vec3& car,
+                        const float my_right[2], const float my_fwd[2],
+                        std::vector<Vec2>& out_pts) noexcept {
+    out_pts.clear();
+    if (gps.pts.size() < 2u || gps.total_len < 1.0f) return;
+
+    const float start_s = std::clamp(car_s, 0.0f, gps.total_len);
+    const float end_s = std::min(gps.total_len, start_s + kGpsLookaheadM);
+    const float span = end_s - start_s;
+    if (span < 1.0f) return;
+
+    // Collect world-space candidates: start, interior raw vertices, and end.
+    std::vector<Vec3>& cands = g_state.gps.local_cands;
+    cands.clear();
+    cands.reserve(64u);
+    cands.push_back(interp_route(gps.pts, gps.cum_s, start_s));
+    for (std::size_t i = 0; i < gps.pts.size(); ++i) {
+        const float s = gps.cum_s[i];
+        if (s <= start_s + 0.4f) continue;
+        if (s >= end_s - 0.4f) break;
+        if (dist2d(cands.back(), gps.pts[i]) >= 0.4f) {
+            cands.push_back(gps.pts[i]);
+        }
+    }
+    const Vec3 end_pt = interp_route(gps.pts, gps.cum_s, end_s);
+    if (dist2d(cands.back(), end_pt) >= 0.25f || cands.size() == 1u) {
+        cands.push_back(end_pt);
+    }
+
+    // If too many vertices, drop the least-deviating interior point (curvature-preserving).
+    while (cands.size() > kGpsMaxOutPts) {
+        std::size_t drop_idx = 1u;
+        float best_err = std::numeric_limits<float>::infinity();
+        for (std::size_t i = 1u; i + 1u < cands.size(); ++i) {
+            const Vec3& a = cands[i - 1u];
+            const Vec3& b = cands[i];
+            const Vec3& c = cands[i + 1u];
+            const float ex = c.x - a.x;
+            const float ey = c.y - a.y;
+            const float seg = std::hypot(ex, ey);
+            float err = 0.0f;
+            if (seg > 1e-4f) {
+                err = std::fabs((b.x - a.x) * ey - (b.y - a.y) * ex) / seg;
+            } else {
+                err = dist2d(a, b);
+            }
+            if (err < best_err) {
+                best_err = err;
+                drop_idx = i;
+            }
+        }
+        cands.erase(cands.begin() + static_cast<std::ptrdiff_t>(drop_idx));
+    }
+
+    // If sparse on a straight/gentle stretch, subdivide longest segments up to kGpsMaxOutPts.
+    const float target_step = std::max(4.0f, span / static_cast<float>(kGpsMaxOutPts - 1u));
+    while (cands.size() < kGpsMaxOutPts) {
+        std::size_t split_idx = 0u;
+        float max_seg = target_step * 1.35f;
+        for (std::size_t i = 0; i + 1u < cands.size(); ++i) {
+            const float d = dist2d(cands[i], cands[i + 1u]);
+            if (d > max_seg) {
+                max_seg = d;
+                split_idx = i + 1u;
+            }
+        }
+        if (split_idx == 0u) break;
+        const Vec3& a = cands[split_idx - 1u];
+        const Vec3& b = cands[split_idx];
+        cands.insert(cands.begin() + static_cast<std::ptrdiff_t>(split_idx),
+                     Vec3{(a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f, (a.z + b.z) * 0.5f});
+    }
+
+    out_pts.reserve(cands.size());
+    for (const Vec3& p : cands) {
+        const float dx = p.x - car.x;
+        const float dy = p.y - car.y;
+        const float fwd = dx * my_fwd[0] + dy * my_fwd[1];
+        const float lat = dx * my_right[0] + dy * my_right[1];
+        out_pts.push_back(Vec2{fwd, lat});
+    }
+}
+
+void update_and_emit_gps(const float my_pos[3], const float my_right[2], const float my_fwd[2]) noexcept {
+    if (!g_state.host || !g_state.host->emit_event) return;
+    g_state.gps.sent_exit_clear = false;
+
+    const bool slot0_pending = query_gps_slot_pending(kGpsWaypointSlot);
+    const std::uintptr_t slots = resolve_gps_slots();
+    if (slots < 0x10000u) {
+        g_state.gps.valid = false;
+        g_state.gps.instr_ok = false;
+        g_state.gps.slot = -1;
+        g_state.gps.tear_hold = 0;
+        emit_gps_inactive(slot0_pending);
+        return;
+    }
+
+    const Vec3 car{my_pos[0], my_pos[1], my_pos[2]};
+    float car_s = 0.0f;
+    float off_m = kFar;
+    bool found = false;
+    bool saw_tear = false;
+
+    // Slot 0 (player waypoint) preferred; Slot 1 (mission route) fallback (skipping race kind 3).
+    const int slot_order[2] = {kGpsWaypointSlot, kGpsMissionSlot};
+    for (int sidx : slot_order) {
+        const std::uintptr_t saddr = slots + static_cast<std::uintptr_t>(sidx) * kGpsSlotSize;
+        const SlotReadResult r = try_load_gps_slot(saddr, sidx, car, my_fwd, g_state.gps, car_s, off_m);
+        if (r == SlotReadResult::Ready) {
+            found = true;
+            g_state.gps.tear_hold = 0;
+            break;
+        }
+        if (r == SlotReadResult::Tear) {
+            saw_tear = true;
+            // Don't fall through to Slot 1 when cached valid Slot 0 hit a transient read tear.
+            if (sidx == kGpsWaypointSlot && g_state.gps.valid && g_state.gps.slot == kGpsWaypointSlot) {
+                break;
+            }
+        }
+    }
+
+    if (!found) {
+        // Hold last valid route briefly across a single mid-write game tear to prevent UI flicker.
+        const float hold_max_off = (g_state.gps.slot == kGpsWaypointSlot) ? kGpsWaypointMaxOffM : kGpsMissionMaxOffM;
+        if (saw_tear && g_state.gps.valid && g_state.gps.tear_hold < kGpsMaxTearHoldTicks) {
+            ++g_state.gps.tear_hold;
+            if (!project_car_on_route(g_state.gps.pts, g_state.gps.cum_s, car, car_s, off_m) ||
+                off_m > hold_max_off) {
+                g_state.road_has_last = false;
+            g_state.road_acc = 1.0;
+            g_state.gps.valid = false;
+                g_state.gps.instr_ok = false;
+                g_state.gps.slot = -1;
+                emit_gps_inactive(slot0_pending);
+                return;
+            }
+        } else {
+            g_state.road_has_last = false;
+            g_state.road_acc = 1.0;
+            g_state.gps.valid = false;
+            g_state.gps.instr_ok = false;
+            g_state.gps.slot = -1;
+            g_state.gps.geom_sig = 0;
+            g_state.gps.instr_sig = 0;
+            g_state.gps.tear_hold = 0;
+            emit_gps_inactive(slot0_pending);
+            return;
+        }
+    }
+
+    const GpsCache& gps = g_state.gps;
+    const float rem_m = std::max(0.0f, gps.total_len - car_s);
+    const Vec3& dest = gps.pts.back();
+
+    // Nearest upcoming turn instruction (type == 2, code != 0) + local 15 m turn angle.
+    bool has_turn = false;
+    int turn_code = 0;
+    int turn_side = 0;
+    float turn_dist = std::numeric_limits<float>::infinity();
+    float turn_s = 0.0f;
+    for (const GpsInstrEntry& in : gps.instrs) {
+        if (in.type != 2u || in.code == 0u || in.idx >= gps.ord_s_for_raw.size()) continue;
+        const float inst_s = gps.ord_s_for_raw[in.idx];
+        const float d = inst_s - car_s;
+        if (d < -2.0f) continue;
+        if (d < turn_dist) {
+            turn_dist = d;
+            turn_s = inst_s;
+            turn_code = static_cast<int>(in.code);
+            turn_side = static_cast<int>(in.side);
+            has_turn = true;
+        }
+    }
+    const float turn_dist_clamped = has_turn ? std::max(0.0f, turn_dist) : 0.0f;
+    float turn_ang = 0.0f;
+    if (has_turn) {
+        float signed_deg = 0.0f;
+        if (local_turn_angle_deg(gps, turn_s, kGpsTurnWindowM, signed_deg)) {
+            turn_ang = std::fabs(signed_deg);
+        }
+    }
+
+    // Nearest upcoming local sharp bend (>= 30 deg across +/- 15 m window, 0..150 m ahead).
+    const SharpBend sharp = find_first_sharp_bend(gps, car_s);
+
+    // Overtake / lane-hold lookahead point (~480 m ahead along route, clamped to route end).
+    const float ahead_s = std::min(gps.total_len, std::max(0.0f, car_s) + kGpsAheadTargetM);
+    const float ahead_dist_m = std::max(0.0f, ahead_s - car_s);
+    const Vec3 ahead_pt = interp_route(gps.pts, gps.cum_s, ahead_s);
+
+    std::vector<Vec2> local_pts;
+    sample_local_route(gps, car_s, car, my_right, my_fwd, local_pts);
+
+    char raw_json[2048] = {};
+    JsonBuf jb(raw_json, sizeof(raw_json));
+    if (!jb.appendf("{\"ok\":true,\"active\":true,\"slot\":%d,\"pending\":%s,\"instr_ok\":%s,\"rem_m\":%.1f,"
+                    "\"dx\":%.1f,\"dy\":%.1f,\"dz\":%.1f,\"off_m\":%.1f,",
+                    gps.slot, slot0_pending ? "true" : "false", gps.instr_ok ? "true" : "false",
+                    static_cast<double>(clean_f(rem_m)),
+                    static_cast<double>(clean_f(dest.x)), static_cast<double>(clean_f(dest.y)),
+                    static_cast<double>(clean_f(dest.z)), static_cast<double>(clean_f(off_m)))) {
+        return;
+    }
+    if (has_turn) {
+        if (!jb.appendf("\"turn\":{\"code\":%d,\"side\":%d,\"dist_m\":%.1f,\"ang\":%.1f},",
+                        turn_code, turn_side,
+                        static_cast<double>(clean_f(turn_dist_clamped)),
+                        static_cast<double>(clean_f(turn_ang)))) {
+            return;
+        }
+    } else {
+        if (!jb.append_lit("\"turn\":null,")) return;
+    }
+    if (sharp.found) {
+        if (!jb.appendf("\"sharp\":{\"dir\":%d,\"ang\":%.1f,\"dist_m\":%.1f},",
+                        sharp.dir, static_cast<double>(clean_f(sharp.ang)),
+                        static_cast<double>(clean_f(sharp.dist_m)))) {
+            return;
+        }
+    } else {
+        if (!jb.append_lit("\"sharp\":null,")) return;
+    }
+    if (!jb.appendf("\"ahead\":{\"x\":%.1f,\"y\":%.1f,\"z\":%.1f,\"dist_m\":%.1f},\"pts\":[",
+                    static_cast<double>(clean_f(ahead_pt.x)), static_cast<double>(clean_f(ahead_pt.y)),
+                    static_cast<double>(clean_f(ahead_pt.z)), static_cast<double>(clean_f(ahead_dist_m)))) {
+        return;
+    }
+
+    for (std::size_t i = 0; i < local_pts.size(); ++i) {
+        char pt_buf[48] = {};
+        const int pn = std::snprintf(pt_buf, sizeof(pt_buf), "%s[%.1f,%.1f]",
+                                     i > 0u ? "," : "",
+                                     static_cast<double>(clean_f(local_pts[i].fwd)),
+                                     static_cast<double>(clean_f(local_pts[i].lat)));
+        if (pn <= 0 || static_cast<std::size_t>(pn) + 2u >= jb.remaining()) break;
+        jb.append_lit(pt_buf);
+    }
+    if (!jb.append_lit("]}")) return;
+
+    g_state.host->emit_event(g_state.host->ctx, sv("fsd:gps"),
+                             vise_str_view_t{jb.data(), jb.size()}, VISE_EVENT_EMIT_NONE);
+}
+
+void emit_mouse_state() noexcept {
+    if (!g_state.host || !g_state.host->emit_event) return;
+    if (!g_state.panel_open) {
+        g_state.prev_lmb = false;
+        return;
+    }
+    HWND fg = ::GetForegroundWindow();
+    if (!fg) return;
+    DWORD fg_pid = 0;
+    ::GetWindowThreadProcessId(fg, &fg_pid);
+    if (fg_pid != ::GetCurrentProcessId()) {
+        g_state.prev_lmb = false;
+        return;
+    }
+    POINT pt{};
+    RECT rc{};
+    if (!::GetCursorPos(&pt) || !::ScreenToClient(fg, &pt) || !::GetClientRect(fg, &rc)) return;
+    const bool down = (::GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+    const bool click = down && !g_state.prev_lmb;
+    g_state.prev_lmb = down;
+    char buf[128] = {};
+    const int n = std::snprintf(buf, sizeof(buf),
+                                "{\"x\":%ld,\"y\":%ld,\"down\":%s,\"click\":%s,\"cw\":%ld,\"ch\":%ld}",
+                                static_cast<long>(pt.x), static_cast<long>(pt.y),
+                                down ? "true" : "false", click ? "true" : "false",
+                                static_cast<long>(rc.right - rc.left), static_cast<long>(rc.bottom - rc.top));
+    if (n > 0 && static_cast<std::size_t>(n) < sizeof(buf)) {
+        g_state.host->emit_event(g_state.host->ctx, sv("fsd:mouse"),
+                                 vise_str_view_t{buf, static_cast<std::size_t>(n)}, VISE_EVENT_EMIT_NONE);
+    }
+}
+
+inline std::uint64_t pack_xy_f32(float x, float y) noexcept {
+    std::uint32_t ux = 0, uy = 0;
+    std::memcpy(&ux, &x, 4);
+    std::memcpy(&uy, &y, 4);
+    return static_cast<std::uint64_t>(ux) | (static_cast<std::uint64_t>(uy) << 32);
+}
+
+inline std::uint64_t pack_f32(float v) noexcept {
+    std::uint32_t u = 0;
+    std::memcpy(&u, &v, 4);
+    return static_cast<std::uint64_t>(u);
+}
+
+bool query_road_node(float wx, float wy, float wz, int nth, std::int32_t& out_id, float& out_hdg, int& out_lanes) noexcept {
+    if (!g_state.host || !g_state.has_natives) return false;
+    float hdg = 0.0f;
+    std::int32_t lanes = 0;
+    vise_native_ctx_v1 ctx{};
+    ctx.size = sizeof(ctx);
+    ctx.arg_count = 8u;
+    ctx.args[0] = pack_xy_f32(wx, wy);
+    ctx.args[1] = pack_f32(wz);
+    ctx.args[2] = static_cast<std::uint64_t>(static_cast<std::uint32_t>(nth));
+    ctx.args[3] = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(&hdg));
+    ctx.args[4] = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(&lanes));
+    ctx.args[5] = 1u;
+    ctx.args[6] = pack_f32(3.0f);
+    ctx.args[7] = 0u;
+    if (g_state.host->invoke_native(g_state.host->ctx, kGetNthClosestVehNodeIdWithHeadingNative, &ctx) != VISE_OK ||
+        ctx.return_count < 1u) {
+        return false;
+    }
+    const std::int32_t id = static_cast<std::int32_t>(ctx.returns[0]);
+    if (id == -1 || (id & 0xFFFF) == 0xFFFF) return false;
+    if (!std::isfinite(hdg)) hdg = 0.0f;
+    out_id = id;
+    out_hdg = hdg;
+    out_lanes = (lanes >= 1 && lanes <= 8) ? static_cast<int>(lanes) : 2;
+    return true;
+}
+
+bool query_road_node_pos_ptr(std::int32_t id, float probe_x, float probe_y, float out_pos[3]) noexcept {
+    if (!g_state.host || !g_state.has_natives) return false;
+    alignas(16) float buf[8] = {};
+    vise_native_ctx_v1 ctx{};
+    ctx.size = sizeof(ctx);
+    ctx.arg_count = 2u;
+    ctx.args[0] = static_cast<std::uint64_t>(static_cast<std::uint32_t>(id));
+    ctx.args[1] = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(buf));
+    if (g_state.host->invoke_native(g_state.host->ctx, kGetVehNodePosNative, &ctx) != VISE_OK) return false;
+    if (!finite3(buf, 80000.0f) || (std::fabs(buf[0]) < 0.05f && std::fabs(buf[1]) < 0.05f)) return false;
+    if (std::hypot(buf[0] - probe_x, buf[1] - probe_y) > 45.0f) return false;
+    out_pos[0] = buf[0];
+    out_pos[1] = buf[1];
+    out_pos[2] = buf[2];
+    return true;
+}
+
+void update_and_emit_roads(double dt, const float my_pos[3], const float my_right[2], const float my_fwd[2]) noexcept {
+    if (!g_state.host || !g_state.host->emit_event || !g_state.has_natives) return;
+
+    // Emit real road lane count + signed ego lateral offset from carriageway center.
+    g_state.road_acc += dt;
+    const float moved = g_state.road_has_last ? std::hypot(my_pos[0] - g_state.road_last_x, my_pos[1] - g_state.road_last_y) : 999.0f;
+    if (g_state.road_acc >= kRoadProbeMinIntervalSec || moved >= 3.0f) {
+        g_state.road_acc = 0.0;
+        g_state.road_last_x = my_pos[0];
+        g_state.road_last_y = my_pos[1];
+        g_state.road_has_last = true;
+
+        std::int32_t cur_id = -1;
+        float cur_hdg = 0.0f;
+        int cur_lanes = 0;
+        const float cx = my_pos[0] + my_fwd[0] * 4.0f;
+        const float cy = my_pos[1] + my_fwd[1] * 4.0f;
+        if (query_road_node(cx, cy, my_pos[2], 1, cur_id, cur_hdg, cur_lanes) && cur_lanes >= 1 && cur_lanes <= 6) {
+            const int clamped_lanes = std::clamp(cur_lanes, 1, 3);
+            if (clamped_lanes == g_state.road_my_lanes) {
+                g_state.road_lanes_cand = clamped_lanes;
+                g_state.road_lanes_streak = 0;
+            } else if (clamped_lanes == g_state.road_lanes_cand) {
+                ++g_state.road_lanes_streak;
+                if (g_state.road_lanes_streak >= 6) {
+                    g_state.road_my_lanes = clamped_lanes;
+                    g_state.road_lanes_streak = 0;
+                    char lbuf[96] = {};
+                    std::snprintf(lbuf, sizeof(lbuf), "fsd-radar: road lanes=%d (confirmed)", clamped_lanes);
+                    log_msg(g_state.host, VISE_LOG_INFO, lbuf);
+                }
+            } else {
+                g_state.road_lanes_cand = clamped_lanes;
+                g_state.road_lanes_streak = 1;
+            }
+            float np[3] = {};
+            if (query_road_node_pos_ptr(cur_id, cx, cy, np) && std::fabs(np[2] - my_pos[2]) <= 4.5f) {
+                // Signed offset of ego car from road node center (+ = right lane, - = left lane).
+                const float el = (my_pos[0] - np[0]) * my_right[0] + (my_pos[1] - np[1]) * my_right[1];
+                g_state.road_ego_lat = std::clamp(el, -12.0f, 12.0f);
+                g_state.road_ego_lat_ok = true;
+            } else {
+                g_state.road_ego_lat_ok = false;
+            }
+        }
+        if (!g_state.road_probe_logged) {
+            g_state.road_probe_logged = true;
+            char lbuf[128] = {};
+            std::snprintf(lbuf, sizeof(lbuf), "fsd-radar: lane count active (lanes=%d ego_lat=%.2f ok=%d)",
+                          g_state.road_my_lanes, static_cast<double>(g_state.road_ego_lat),
+                          g_state.road_ego_lat_ok ? 1 : 0);
+            log_msg(g_state.host, VISE_LOG_INFO, lbuf);
+        }
+    }
+
+    char raw_json[96] = {};
+    const int n = std::snprintf(raw_json, sizeof(raw_json),
+                                "{\"ok\":true,\"lanes\":%d,\"ego_lat\":%.2f,\"lat_ok\":%s,\"segs\":[]}",
+                                g_state.road_my_lanes,
+                                static_cast<double>(clean_f(g_state.road_ego_lat)),
+                                g_state.road_ego_lat_ok ? "true" : "false");
+    if (n > 0 && static_cast<std::size_t>(n) < sizeof(raw_json)) {
+        g_state.host->emit_event(g_state.host->ctx, sv("fsd:roads"),
+                                 vise_str_view_t{raw_json, static_cast<std::size_t>(n)}, VISE_EVENT_EMIT_NONE);
+    }
+}
+
+void scan_vehicles(double dt) noexcept {
+    if (!g_state.ready) {
+        if (!resolve_game_image(g_state.host, g_state.base)) return;
+        g_state.ready = true;
+        char buf[160] = {};
+        std::snprintf(buf, sizeof(buf), "fsd-radar: ready (build 1.0.2.1, hook-free, npc_blinkers=%s, gps=direct)",
+                      (g_state.script_handle_fn && g_state.has_natives) ? "yes" : "no");
+        log_msg(g_state.host, VISE_LOG_INFO, buf);
+    }
+
+    std::uintptr_t my_veh = 0;
+    if (!read_val(g_state.base + kCurrentVehicleRva, my_veh) || my_veh < 0x10000u) {
+        if (g_state.logged_in_veh) {
+            g_state.logged_in_veh = false;
+            g_state.prev.clear();
+            g_state.ent_dims.clear();
+            g_state.road_has_last = false;
+            g_state.road_acc = 1.0;
+            g_state.gps.valid = false;
+            g_state.gps.instr_ok = false;
+            g_state.gps.slot = -1;
+            g_state.gps.geom_sig = 0;
+            g_state.gps.instr_sig = 0;
+            g_state.gps.tear_hold = 0;
+            if (!g_state.gps.sent_exit_clear) {
+                g_state.gps.sent_exit_clear = true;
+                emit_gps_inactive(false);
+            }
+        }
+        return;
+    }
+
+    PoolInfo pool{};
+    if (!read_pool(g_state.base, kVehiclePoolRva, pool) || my_veh < pool.storage) return;
+    const std::uintptr_t my_off = my_veh - pool.storage;
+    if ((my_off % pool.size) != 0 || (my_off / pool.size) >= pool.count) return;
+
+    std::uintptr_t my_vt = 0;
+    float my_pos[3] = {}, my_right[2] = {}, my_fwd[2] = {}, my_fwd_slope = 0.0f;
+    std::uint32_t my_id = 0;
+    if (!read_val(my_veh, my_vt) || my_vt < 0x10000u || !unpack_position(my_veh, my_pos) ||
+        !read_basis_2d(my_veh, my_right, my_fwd, my_fwd_slope) || !read_val(my_veh + kEntityIdOff, my_id)) {
+        return;
+    }
+
+    g_state.logged_in_veh = true;
+    ++g_state.frame_stamp;
+
+    // Emit direct GPS route feed even if vehicle pool flags read fails momentarily.
+    update_and_emit_gps(my_pos, my_right, my_fwd);
+    update_and_emit_roads(dt, my_pos, my_right, my_fwd);
+
+    g_state.flags_buf.resize(pool.count);
+    if (!read_mem(pool.flags, g_state.flags_buf.data(), static_cast<std::size_t>(pool.count) * 4u)) return;
+
+    const float fdt = static_cast<float>(dt);
+    int dim_lookups_left = kMaxDimLookupsPerScan;
+    int count = 0;
+    const float my_spd_raw = update_speed(my_id, my_veh, my_pos, fdt);
+    const float my_speed = my_spd_raw >= 0.0f ? my_spd_raw : 0.0f;
+    const VehDims my_dims = get_vehicle_dims(my_id, my_veh, dim_lookups_left);
+
+    std::uintptr_t ahead_ent = 0, left_ent = 0, right_ent = 0;
+    float ahead_dist = kFar, ahead_gap = kFar, ahead_len = kDefaultHalfLenM * 2.0f, ahead_wid = kDefaultHalfWidM * 2.0f, ahead_speed = -1.0f;
+    int ahead_dir = 0, ahead_blinker = 0;
+    float behind_dist = kFar, behind_gap = kFar;
+    float left_ent_dist = kFar, left_ent_speed = -1.0f, left_oncoming_dist = kFar, left_oncoming_gap = kFar, left_oncoming_speed = -1.0f;
+    float left_ahead_dist = kFar, left_ahead_gap = kFar, left_ahead_speed = -1.0f;
+    int left_side_blocked = 0, left_blinker = 0, left_cross = 0;
+    float right_ent_dist = kFar, right_ent_speed = -1.0f, right_oncoming_dist = kFar, right_oncoming_gap = kFar, right_oncoming_speed = -1.0f;
+    float right_ahead_dist = kFar, right_ahead_gap = kFar, right_ahead_speed = -1.0f;
+    int right_side_blocked = 0, right_blinker = 0, right_cross = 0;
+
+    std::vector<VisCar> vis;
+    vis.reserve(64);
+
+    const float max_r2 = kMaxRadiusM * kMaxRadiusM;
+    for (std::uint32_t i = 0; i < pool.count; ++i) {
+        if (!slot_used(g_state.flags_buf[i], pool.mask)) continue;
+        const std::uintptr_t ent = pool.storage + static_cast<std::uintptr_t>(i) * pool.size;
+        if (ent == my_veh) continue;
+        std::uintptr_t vt = 0;
+        if (!read_val(ent, vt) || vt < 0x10000u) continue;
+        float pos[3] = {};
+        if (!unpack_position(ent, pos)) continue;
+        const float dx = pos[0] - my_pos[0];
+        const float dy = pos[1] - my_pos[1];
+        const float dz = pos[2] - my_pos[2];
+        const float d2 = dx * dx + dy * dy;
+        if (d2 > max_r2 || d2 < 0.25f) continue;
+        const float fwd = dx * my_fwd[0] + dy * my_fwd[1];
+        const float lat = dx * my_right[0] + dy * my_right[1];
+        // Pitch-compensated vertical delta eliminates overpass/underpass phantom radar hits.
+        const float dz_rel = dz - fwd * my_fwd_slope;
+        const float max_dz = (std::fabs(fwd) > kMaxDzFarDistM) ? kMaxDzFarM : kMaxDzNearM;
+        if (std::fabs(dz_rel) > max_dz) continue;
+        std::uint32_t eid = 0;
+        if (!read_val(ent + kEntityIdOff, eid) || eid == 0u) continue;
+
+        const float spd = update_speed(eid, ent, pos, fdt);
+        float other_fwd[2] = {};
+        int dir = 0;
+        float dot_f = 1.0f, dot_r = 0.0f;
+        if (read_fwd_2d(ent, other_fwd)) {
+            const float dot = other_fwd[0] * my_fwd[0] + other_fwd[1] * my_fwd[1];
+            dot_f = std::fabs(dot);
+            dot_r = std::fabs(other_fwd[0] * my_right[0] + other_fwd[1] * my_right[1]);
+            if (dot >= 0.35f) dir = 1;
+            else if (dot <= -0.35f) dir = -1;
+        }
+        ++count;
+
+        VehDims o_dims{ent, kDefaultHalfLenM, kDefaultHalfWidM, false, g_state.frame_stamp};
+        if (std::fabs(lat) <= 6.0f && fwd >= -20.0f && fwd <= 200.0f) {
+            o_dims = get_vehicle_dims(eid, ent, dim_lookups_left);
+        } else {
+            // Reuse already-cached real dimensions for outer visual lanes without spending native lookups.
+            auto dit = g_state.ent_dims.find(eid);
+            if (dit != g_state.ent_dims.end() && dit->second.ent == ent) {
+                dit->second.stamp = g_state.frame_stamp;
+                o_dims = dit->second;
+            }
+        }
+        const float o_hl_proj = o_dims.half_len * dot_f + o_dims.half_wid * dot_r;
+        const float o_hw_proj = o_dims.half_wid * dot_f + o_dims.half_len * dot_r;
+        const float my_lane_w = (dir != 0)
+            ? std::clamp(my_dims.half_wid + std::min(o_hw_proj, 1.85f) - 0.55f, kMyLaneHalfW, 2.15f)
+            : kMyLaneHalfW;
+        const float rear_gap = std::max(0.0f, -fwd - my_dims.half_len - o_hl_proj);
+        const float front_gap = std::max(0.0f, fwd - my_dims.half_len - o_hl_proj);
+
+        if (std::fabs(lat) <= my_lane_w && fwd >= 2.0f && fwd <= 75.0f && front_gap < ahead_gap) {
+            ahead_ent = ent; ahead_dist = fwd; ahead_gap = front_gap;
+            ahead_len = o_dims.half_len * 2.0f; ahead_wid = o_dims.half_wid * 2.0f;
+            ahead_speed = spd; ahead_dir = dir;
+        }
+        if (std::fabs(lat) <= std::max(kBehindHalfW, my_dims.half_wid + o_dims.half_wid) && fwd <= -1.2f && rear_gap <= 14.0f) {
+            if (rear_gap < behind_gap) { behind_dist = -fwd; behind_gap = rear_gap; }
+        }
+        const float rear_margin = (dir == 1 && fwd < 0.0f && spd > my_speed + 2.0f)
+            ? std::clamp(4.0f + (spd - my_speed) * 2.2f, 4.0f, 35.0f)
+            : 4.0f;
+
+        if (lat >= -kSideOuterW && lat <= -kSideInnerW) {
+            if ((fwd + o_hl_proj) >= -(my_dims.half_len + rear_margin) && (fwd - o_hl_proj) <= (my_dims.half_len + 18.0f))
+                left_side_blocked = 1;
+            if (dir == 1 && fwd >= -6.0f && fwd <= 48.0f && std::fabs(fwd) < left_ent_dist) {
+                left_ent_dist = std::fabs(fwd); left_ent = ent; left_ent_speed = spd;
+            }
+            if (dir == -1 && lat >= -kOncomingOuterW && fwd >= 0.0f && fwd <= 200.0f && front_gap < left_oncoming_gap) {
+                left_oncoming_dist = fwd; left_oncoming_gap = front_gap; left_oncoming_speed = spd;
+            } else if (dir == 0 && fwd >= -4.0f && fwd <= 35.0f) {
+                left_cross = 1;
+            } else if (dir == 1 && (fwd - o_hl_proj) > (my_dims.half_len + 18.0f) && fwd <= 64.0f && front_gap < left_ahead_gap) {
+                left_ahead_dist = fwd; left_ahead_gap = front_gap; left_ahead_speed = spd;
+            }
+        }
+        if (lat >= kSideInnerW && lat <= kSideOuterW) {
+            if ((fwd + o_hl_proj) >= -(my_dims.half_len + rear_margin) && (fwd - o_hl_proj) <= (my_dims.half_len + 18.0f))
+                right_side_blocked = 1;
+            if (dir == 1 && fwd >= -6.0f && fwd <= 48.0f && std::fabs(fwd) < right_ent_dist) {
+                right_ent_dist = std::fabs(fwd); right_ent = ent; right_ent_speed = spd;
+            }
+            if (dir == -1 && lat <= kOncomingOuterW && fwd >= 0.0f && fwd <= 200.0f && front_gap < right_oncoming_gap) {
+                right_oncoming_dist = fwd; right_oncoming_gap = front_gap; right_oncoming_speed = spd;
+            } else if (dir == 0 && fwd >= -4.0f && fwd <= 35.0f) {
+                right_cross = 1;
+            } else if (dir == 1 && (fwd - o_hl_proj) > (my_dims.half_len + 18.0f) && fwd <= 64.0f && front_gap < right_ahead_gap) {
+                right_ahead_dist = fwd; right_ahead_gap = front_gap; right_ahead_speed = spd;
+            }
+        }
+
+        if (fwd >= kVisMinFwdM && fwd <= kVisMaxFwdM && std::fabs(lat) <= kVisMaxAbsLatM) {
+            vis.push_back(VisCar{fwd, lat, o_dims.half_wid, dir, 0, 0, ent});
+        }
+    }
+
+    // Deduplicate blinker native queries when a wide vehicle straddles lead and side lanes.
+    if (ahead_ent != 0u && ahead_dir == 1) ahead_blinker = read_npc_blinker(ahead_ent);
+    if (left_ent != 0u) {
+        left_blinker = (left_ent == ahead_ent) ? ahead_blinker : read_npc_blinker(left_ent);
+    }
+    if (right_ent != 0u) {
+        if (right_ent == ahead_ent) right_blinker = ahead_blinker;
+        else if (right_ent == left_ent) right_blinker = left_blinker;
+        else right_blinker = read_npc_blinker(right_ent);
+    }
+
+    // Sort all visible candidates by real distance from ego vehicle and keep the 16 closest,
+    // ensuring the tracked lead vehicle is never evicted by dense traffic.
+    std::sort(vis.begin(), vis.end(), [](const VisCar& a, const VisCar& b) {
+        return (a.fwd * a.fwd + a.lat * a.lat) < (b.fwd * b.fwd + b.lat * b.lat);
+    });
+    if (vis.size() > kMaxVisCars) {
+        if (ahead_ent != 0u) {
+            auto lead_it = std::find_if(vis.begin() + static_cast<std::ptrdiff_t>(kMaxVisCars), vis.end(),
+                                        [ahead_ent](const VisCar& c) { return c.ent == ahead_ent; });
+            if (lead_it != vis.end()) {
+                std::swap(vis[kMaxVisCars - 1u], *lead_it);
+            }
+        }
+        vis.resize(kMaxVisCars);
+    }
+
+    for (auto& c : vis) {
+        if (c.ent == ahead_ent && ahead_ent != 0u) { c.is_lead = 1; c.blk = ahead_blinker; }
+        else if (c.ent == left_ent && left_ent != 0u) c.blk = left_blinker;
+        else if (c.ent == right_ent && right_ent != 0u) c.blk = right_blinker;
+    }
+
+    if ((g_state.frame_stamp % 30u) == 0u) {
+        for (auto it = g_state.prev.begin(); it != g_state.prev.end();)
+            it = (g_state.frame_stamp - it->second.stamp > 20u) ? g_state.prev.erase(it) : std::next(it);
+        for (auto it = g_state.ent_dims.begin(); it != g_state.ent_dims.end();)
+            it = (g_state.frame_stamp - it->second.stamp > 60u) ? g_state.ent_dims.erase(it) : std::next(it);
+    }
+
+    char json[2048] = {};
+    JsonBuf jb(json, sizeof(json));
+    if (!jb.appendf(
+            "{\"ok\":true,\"n\":%d,\"spd\":%.1f,\"sz\":%d,\"ml\":%.1f,\"mw\":%.1f,"
+            "\"ad\":%.1f,\"ag\":%.1f,\"al\":%.1f,\"aw\":%.1f,\"as\":%.1f,\"asd\":%d,\"ab\":%d,"
+            "\"bd\":%.1f,\"bg\":%.1f,"
+            "\"lsb\":%d,\"lb\":%d,\"ls\":%.1f,\"lod\":%.1f,\"log\":%.1f,\"los\":%.1f,\"lc\":%d,\"lad\":%.1f,\"lag\":%.1f,\"las\":%.1f,"
+            "\"rsb\":%d,\"rb\":%d,\"rs\":%.1f,\"rod\":%.1f,\"rog\":%.1f,\"ros\":%.1f,\"rc\":%d,\"rad\":%.1f,\"rag\":%.1f,\"ras\":%.1f,"
+            "\"cars\":[",
+            count, static_cast<double>(clean_f(my_speed)), g_state.dims_ok ? 1 : 0,
+            static_cast<double>(my_dims.half_len * 2.0f), static_cast<double>(my_dims.half_wid * 2.0f),
+            static_cast<double>(ahead_dist), static_cast<double>(ahead_gap),
+            static_cast<double>(ahead_len), static_cast<double>(ahead_wid),
+            static_cast<double>(ahead_speed), ahead_dir, ahead_blinker,
+            static_cast<double>(behind_dist), static_cast<double>(behind_gap),
+            left_side_blocked, left_blinker, static_cast<double>(left_ent_speed),
+            static_cast<double>(left_oncoming_dist), static_cast<double>(left_oncoming_gap),
+            static_cast<double>(left_oncoming_speed), left_cross,
+            static_cast<double>(left_ahead_dist), static_cast<double>(left_ahead_gap),
+            static_cast<double>(left_ahead_speed),
+            right_side_blocked, right_blinker, static_cast<double>(right_ent_speed),
+            static_cast<double>(right_oncoming_dist), static_cast<double>(right_oncoming_gap),
+            static_cast<double>(right_oncoming_speed), right_cross,
+            static_cast<double>(right_ahead_dist), static_cast<double>(right_ahead_gap),
+            static_cast<double>(right_ahead_speed))) {
+        return;
+    }
+
+    for (std::size_t i = 0; i < vis.size(); ++i) {
+        char cbuf[64] = {};
+        const int cn = std::snprintf(cbuf, sizeof(cbuf), "%s[%.1f,%.1f,%.1f,%d,%d,%d]",
+                                     i > 0u ? "," : "",
+                                     static_cast<double>(clean_f(vis[i].fwd)),
+                                     static_cast<double>(clean_f(vis[i].lat)),
+                                     static_cast<double>(vis[i].hw),
+                                     vis[i].dir, vis[i].is_lead, vis[i].blk);
+        if (cn <= 0 || static_cast<std::size_t>(cn) + 2u >= jb.remaining()) break;
+        jb.append_lit(cbuf);
+    }
+    if (!jb.append_lit("]}")) return;
+
+    if (g_state.host && g_state.host->emit_event) {
+        g_state.host->emit_event(g_state.host->ctx, sv("fsd:radar"),
+                                 vise_str_view_t{jb.data(), jb.size()}, VISE_EVENT_EMIT_NONE);
+    }
+}
+
+void VISE_CALL on_cmd_event(void* /*user*/, vise_str_view_t /*name*/, vise_str_view_t payload) noexcept {
+    if (!payload.data || payload.len == 0) return;
+    std::string s(payload.data, payload.len);
+    if (s.find("\"panel_state\"") != std::string::npos) {
+        g_state.panel_open = (s.find("\"open\":true") != std::string::npos) ||
+                             (s.find("\"open\": true") != std::string::npos);
+    }
+}
+
+void VISE_CALL on_tick(void* /*user*/, double dt_seconds) noexcept {
+    try {
+        if (!g_state.host || !std::isfinite(dt_seconds) || dt_seconds <= 0.0) return;
+        g_state.mouse_acc += dt_seconds;
+        if (g_state.mouse_acc >= kMouseIntervalSec) {
+            g_state.mouse_acc = 0.0;
+            emit_mouse_state();
+        }
+        g_state.emit_acc += dt_seconds;
+        if (g_state.emit_acc < kEmitIntervalSec) return;
+        const double scan_dt = g_state.emit_acc;
+        g_state.emit_acc = 0.0;
+        scan_vehicles(scan_dt);
+    } catch (...) {}
+}
+
+} // namespace
+
+VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
+    try {
+        if (!host || !info || host->abi_major != VISE_ABI_MAJOR || host->abi_minor < 3 ||
+            host->size < kMinHostSize) {
+            return VISE_ERR_ABI_MISMATCH;
+        }
+        if (g_state.host != nullptr) return VISE_ERR_ALREADY_REGISTERED;
+        int32_t has_tick = 0;
+        if (!host->query_capability ||
+            host->query_capability(host->ctx, sv("script_tick"), &has_tick) != VISE_OK || !has_tick) {
+            return VISE_ERR_NOT_SUPPORTED;
+        }
+
+        info->size = sizeof(vise_plugin_info_v1);
+        info->abi_major = VISE_ABI_MAJOR;
+        info->abi_minor = 3;
+        info->name = sv("fsd-radar");
+        info->version = sv("1.1.1");
+        info->author = sv("sephirods");
+
+        g_state = State{};
+        g_state.host = host;
+
+        vise_handle_t th{};
+        const vise_status_t st = host->register_tick(host->ctx, &on_tick, nullptr, &th);
+        if (st != VISE_OK) {
+            g_state = State{};
+            return st;
+        }
+        g_state.tick_handle = th;
+        if (host->subscribe_event) {
+            host->subscribe_event(host->ctx, sv("fsd:cmd"), &on_cmd_event, nullptr, &g_state.cmd_ev_handle);
+        }
+        log_msg(host, VISE_LOG_INFO, "fsd-radar: v1.1.1 loaded (hook-free radar 10 Hz + direct GPS 10 Hz + 3D traffic feed)");
+        return VISE_OK;
+    } catch (...) {
+        g_state = State{};
+        return VISE_ERR_INTERNAL;
+    }
+}
+
+VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host) {
+    try {
+        if (!g_state.host || g_state.host != host) return;
+        if (host->unsubscribe_event && g_state.cmd_ev_handle.id) {
+            host->unsubscribe_event(host->ctx, g_state.cmd_ev_handle);
+        }
+        if (g_state.tick_handle.id && host->unregister_tick) {
+            host->unregister_tick(host->ctx, g_state.tick_handle);
+        }
+        log_msg(host, VISE_LOG_INFO, "fsd-radar: unloaded");
+        g_state = State{};
+    } catch (...) {
+        g_state = State{};
+    }
+}

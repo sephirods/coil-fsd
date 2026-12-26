@@ -1,0 +1,10 @@
+# Build outputs & local backups
+build/
+dist/
+*.asi
+*.dll
+*.o
+*.zip
+*.log
+backups/
+tools/

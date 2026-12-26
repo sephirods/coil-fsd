@@ -1,0 +1,56 @@
+name: Build & Release Coil FSD
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v1.0.0)'
+        required: true
+        default: 'v1.0.0'
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install MinGW-w64 & zip
+        run: sudo apt-get update && sudo apt-get install -y g++-mingw-w64-x86-64 zip
+
+      - name: Build fsd-radar.asi (hook-free)
+        run: |
+          mkdir -p dist/plugins dist/scripts/lib
+          x86_64-w64-mingw32-g++ -std=c++20 -O2 -Wall -Wextra -shared \
+            -static -static-libgcc -static-libstdc++ \
+            -Iplugins \
+            plugins/fsd_radar.cpp \
+            -luser32 \
+            -o dist/plugins/fsd-radar.asi
+          cp scripts/fsd.luau dist/scripts/fsd.luau
+          cp scripts/lib/fsd_ui.luau dist/scripts/lib/fsd_ui.luau
+          cp README.md dist/README.md
+          cp LICENSE dist/LICENSE
+
+      - name: Package release archive
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          (cd dist && zip -r "../CoilFSD-${TAG}.zip" .)
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "$TAG" \
+            "CoilFSD-${TAG}.zip" \
+            "dist/plugins/fsd-radar.asi" \
+            "dist/scripts/fsd.luau" \
+            "dist/scripts/lib/fsd_ui.luau" \
+            --title "Coil FSD $TAG" \
+            --notes "Initial standalone release of Coil FSD for GTA VI 1.0.2.1 (VISE / LARP). Extract CoilFSD-${TAG}.zip into your VISE/LARP bin folder (places plugins/fsd-radar.asi, scripts/fsd.luau, and scripts/lib/fsd_ui.luau). Includes hook-free 10 Hz radar & direct GPS memory reader, real-time Coil FSD HUD mini-widget with curved asphalt, adaptive lanes, dashed amber overtake S-curve, Next-Turn strip, optional Always-Show toggle, minimap-only person-dot blips (0x811F9939), F1 settings panel (EN/ES, KB/Pad/Mouse), and FSD-only anti-drift. See README.md for controls and credits."
