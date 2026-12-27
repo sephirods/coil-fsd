@@ -30,7 +30,7 @@ jobs:
             -static -static-libgcc -static-libstdc++ \
             -Iplugins \
             plugins/fsd_radar.cpp \
-            -luser32 \
+            -luser32 -lws2_32 \
             -o dist/plugins/fsd-radar.asi
           cp scripts/fsd.luau dist/scripts/fsd.luau
           cp scripts/lib/fsd_ui.luau dist/scripts/lib/fsd_ui.luau
