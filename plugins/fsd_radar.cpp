@@ -1,6 +1,6 @@
 // fsd-radar.asi — Read-only GTA VI 1.0.2.1 vehicle radar + direct GPS reader + Win32 mouse bridge
 // for Coil FSD (VISE).
-// ZERO GPU/D3D12/DXGI/SwapChain/MinHook hooks, ZERO memory writes: completely safe with LARP's DX12
+// ZERO GPU/D3D12/DXGI/SwapChain/MinHook hooks, ZERO memory writes: completely safe with VISE's DX12
 // wrapper, DLSS, XeSS, FSR, and Frame Generation 2x+.
 //
 // Attribution (MIT):

@@ -59,7 +59,7 @@ jobs:
             printf '%s\n' \
               "### Install" \
               "1. Download **\`CoilFSD-${TAG}.zip\`** below." \
-              "2. Extract it directly into your VISE/LARP **\`bin\`** folder (\`plugins/fsd-radar.asi\`, \`scripts/fsd.luau\`, \`scripts/lib/fsd_ui.luau\`)." \
+              "2. Extract it directly into your VISE **\`bin\`** folder (\`plugins/fsd-radar.asi\`, \`scripts/fsd.luau\`, \`scripts/lib/fsd_ui.luau\`)." \
               "" \
               "### What's New" \
               "- **Helicopter & Plane autopilot** — fly straight to your waypoint with a new dedicated sky HUD (compass, altitude, and heading)." \
@@ -74,7 +74,7 @@ jobs:
               "### Notes" \
               "- Helicopters descend to **40 m** and hand control back so you can land manually; planes hand control back near the destination (**250 m**)." \
               "- Some aircraft behaviors may still have minor quirks due to limited GTA VI \`1.0.2.1\` documentation." \
-              "- For **GTA VI \`1.0.2.1\` (VISE / LARP)**." \
+              "- For **GTA VI \`1.0.2.1\` (VISE)**." \
               "" \
               "### Credits" \
               "- Aircraft, boat, and radar improvements adapted from **[EraSoftware/AutoDriveUnlocked](https://github.com/EraSoftware/AutoDriveUnlocked)** (Polaris, MIT)." \
