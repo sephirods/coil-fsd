@@ -818,7 +818,7 @@ V2.stuck_look = function(x: number, y: number, hdg_rad: number, speed: number, d
 end
 
 -- Pure Luau port of ADU gps_line.h::forBends (MIT) over ego-local fsd:gps polyline pts.
-V2.bend_speed_limit = function(pts: any, kind: number): number
+V2.bend_speed_limit = function(pts: any, kind: number, grip_scale: number?): number
     if type(pts) ~= "table" or #pts < 6 then
         return math.huge
     end
@@ -848,11 +848,11 @@ V2.bend_speed_limit = function(pts: any, kind: number): number
     if avg_step < 0.5 then
         return math.huge
     end
-    local grip = if kind == 2 then V2.BEND_GRIP_BIKE else V2.BEND_GRIP_CAR
+    local grip = (if kind == 2 then V2.BEND_GRIP_BIKE else V2.BEND_GRIP_CAR) * (if grip_scale ~= nil then clamp(grip_scale, 0.65, 1.0) else 1.0)
     local limit = math.huge
     for i = 3, n - 2 do
         local dist_i = ds[i]
-        if dist_i > 85.0 then
+        if dist_i > 140.0 then
             break
         end
         for _, reach in ipairs(V2.BEND_REACHES) do
@@ -1389,7 +1389,7 @@ end
 -- Returns: (dir: 1=left, -1=right, 0=none, angle_deg, dist_m).
 local function get_upcoming_gps_turn(veh: string, speed: number, min_angle_deg: number): (number, number, number)
     local st: any = state
-    local look_m = clamp(50.0 + speed * 2.4, 55.0, 140.0)
+    local look_m = clamp(60.0 + speed * 3.8, 65.0, 220.0)
     if gps_event_active() then
         local best_dir, best_ang, best_dist = 0, 0.0, 999.0
         local t = st.gps.turn
@@ -3729,27 +3729,34 @@ end
                 end
             end
         end
-        -- 2. Anticipatory GPS turn & ramp braking + cornering assist (Fast/Race, prevents exit-ramp guardrail crashes).
+        -- 2. Anticipatory GPS turn & ramp braking + cornering assist (Fast/Race; scales earlier/slower for heavy trucks/SUVs).
         if ap_speed_mode >= 3 then
+            local heavy_t = 0.0
+            if radar_fresh() then
+                local my_len = rnum("ml", 4.8)
+                local my_wid = rnum("mw", 1.95)
+                heavy_t = clamp(math.max((my_len - 5.2) / 3.0, (my_wid - 2.15) / 0.55), 0.0, 1.0)
+            end
             if speed > 16.0 then
                 local t_dir, t_ang, t_dist = get_upcoming_gps_turn(veh, speed, 20.0)
-                if t_dir ~= 0 and t_ang >= 25.0 and t_dist < 165.0 then
-                    local corner_target = clamp(28.0 - (t_ang - 15.0) * 0.48, 10.5, 24.0)
+                if t_dir ~= 0 and t_ang >= 25.0 and t_dist < 225.0 then
+                    local corner_target = clamp(28.0 - (t_ang - 15.0) * 0.48, 10.5, 24.0) * (1.0 - 0.22 * heavy_t)
                     if speed > corner_target + 1.5 then
-                        local rem_t = math.max(t_dist - 14.0, 0.0)
-                        local v_allow = math.sqrt(corner_target * corner_target + 2.0 * 5.2 * rem_t)
+                        local rem_t = math.max(t_dist - 16.0, 0.0)
+                        local plan_decel = 5.2 - 1.2 * heavy_t
+                        local v_allow = math.sqrt(corner_target * corner_target + 2.0 * plan_decel * rem_t)
                         if speed > v_allow then
-                            share = math.min(share, clamp((v_allow - speed + 5.0) / 8.0, 0.06, 0.80))
-                            ap_brake_decel = math.max(ap_brake_decel, clamp((speed - v_allow) * 0.72, 1.2, 6.8))
+                            share = math.min(share, clamp((v_allow - speed + 5.0) / 8.0, 0.04, 0.80))
+                            ap_brake_decel = math.max(ap_brake_decel, clamp((speed - v_allow) * 0.80, 1.4, 8.8))
                         end
                     end
                 end
                 -- Multi-reach bend lookahead (pure Luau port of ADU gps_line.h::forBends, MIT).
                 if gps_event_active() and type(st_wh.gps.pts) == "table" then
-                    local bend_v = V2.bend_speed_limit(st_wh.gps.pts, state.kind)
+                    local bend_v = V2.bend_speed_limit(st_wh.gps.pts, state.kind, 1.0 - 0.28 * heavy_t)
                     if is_finite(bend_v) and speed > bend_v + 1.0 then
-                        share = math.min(share, clamp((bend_v - speed + 5.0) / 8.0, 0.08, 0.85))
-                        ap_brake_decel = math.max(ap_brake_decel, clamp((speed - bend_v) * 0.65, 1.0, 6.2))
+                        share = math.min(share, clamp((bend_v - speed + 5.0) / 8.0, 0.05, 0.85))
+                        ap_brake_decel = math.max(ap_brake_decel, clamp((speed - bend_v) * 0.78, 1.2, 8.5))
                     end
                 end
             end
@@ -3927,10 +3934,12 @@ end
         end
         if speed > 27.8 and ap_brake_decel > 0.1 then
             if ap_turn_rate > 0.25 then
-                ap_brake_decel = math.min(ap_brake_decel, 5.2)
-                share = math.max(share, 0.25)
+                ap_brake_decel = math.min(ap_brake_decel, 6.0)
+                if ap_brake_decel < 4.0 then
+                    share = math.max(share, 0.25)
+                end
             else
-                ap_brake_decel = math.min(ap_brake_decel, 6.8)
+                ap_brake_decel = math.min(ap_brake_decel, 9.0)
             end
         end
         -- Apply longitudinal braking when all wheels are grounded (down to ~2 km/h when guarding close bumpers).
