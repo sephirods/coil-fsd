@@ -1,4 +1,4 @@
--- Coil FSD v1.0 — Standalone Full Self-Driving script for GTA VI 1.0.2.1 (VISE Luau)
+-- Coil FSD v1.0.1 — Standalone Full Self-Driving script for GTA VI 1.0.2.1 (VISE Luau)
 -- Pairs with plugins/fsd-radar.asi ("fsd:radar", "fsd:hud", "fsd:toast", "fsd:cmd").
 --
 -- Attribution: Driving-math helpers (clamp/fade/across_along/wet_factor/hold_power/
@@ -1182,6 +1182,26 @@ local function get_upcoming_gps_turn(veh: string, speed: number, min_angle_deg: 
     return 0, 0.0, 999.0
 end
 
+local function issue_autopilot_to_coord(veh: string, dx: number, dy: number, dz: number, pace: number, style_num: number, no_limit: boolean): boolean
+    local full_style = bit32.bor(style_num, K_GPS_ROUTE)
+    local style_u64 = string.format("0x%016X", full_style)
+    try_call("VEHICLE::_ALLOW_AUTOPILOT_FOR_VEHICLE", "h,b->", veh, true)
+    local ok_ap = try_call(
+        "TASK::_TASK_VEHICLE_AUTOPILOT_TO_COORD",
+        "h,i32,v3,f32,u64->",
+        veh,
+        AUTOPILOT_MISSION,
+        dx,
+        dy,
+        dz,
+        pace,
+        style_u64
+    )
+    try_call("VEHICLE::_SET_AUTOPILOT_ACTIVE", "h,b->", veh, true)
+    try_call("TASK::_REQUEST_AUTOPILOT_DRIVE_FLAG", "h,b->", veh, no_limit)
+    return ok_ap
+end
+
 local function apply_overtake_style(me: string, veh: string, overtaking: boolean)
     if not ap_using_gps or state.kind == 3 then
         ap_overtake_style_applied = overtaking
@@ -1213,21 +1233,8 @@ local function apply_overtake_style(me: string, veh: string, overtaking: boolean
         if ap_speed_mode >= 3 then
             pass_style = bit32.bor(pass_style, 0x200)
         end
-        try_call("VEHICLE::_ALLOW_AUTOPILOT_FOR_VEHICLE", "h,b->", veh, true)
-        local ok_ap = try_call(
-            "TASK::_TASK_VEHICLE_AUTOPILOT_MISSION_COORS_TARGET",
-            "h,v3,f32,i32,i32,f32->",
-            veh,
-            dx,
-            dy,
-            dz,
-            pace,
-            pass_style,
-            AUTOPILOT_MISSION,
-            AUTOPILOT_STOP_RANGE
-        )
-        try_call("VEHICLE::_SET_AUTOPILOT_ACTIVE", "h,b->", veh, true)
-        try_call("TASK::_REQUEST_AUTOPILOT_DRIVE_FLAG", "h,b->", veh, no_limit)
+        -- Use _TASK_VEHICLE_AUTOPILOT_TO_COORD (mission=1) so first-person hands stay on the wheel.
+        local ok_ap = issue_autopilot_to_coord(veh, dx, dy, dz, pace, pass_style, no_limit)
         ap_overtake_took_task = ok_ap
         ap_overtake_style_applied = ok_ap
         if ok_ap then
@@ -1238,16 +1245,15 @@ local function apply_overtake_style(me: string, veh: string, overtaking: boolean
         return
     end
 
-    -- Hand control right back to exact GPS-line cruise with safe base style.
-    local gps_flags = bit32.bor(base_style, K_GPS_ROUTE)
-    try_call("VEHICLE::_SET_AUTOPILOT_ACTIVE", "h,b->", veh, false)
-    try_call("TASK::_REQUEST_AUTOPILOT_DRIVE_FLAG", "h,b->", veh, no_limit)
-    if ap_overtake_took_task then
-        try_call("TASK::TASK_VEHICLE_DRIVE_WANDER", "h,h,f32,i32,b->", me, veh, pace, gps_flags, true)
+    -- Hand control right back to vehicle autopilot cruise toward destination (keeps hands on wheel).
+    local rx = ap_dest_x or ap_wp_x or 0.0
+    local ry = ap_dest_y or ap_wp_y or 0.0
+    local rz = ap_dest_z or ap_wp_z or 0.0
+    if (ap_overtake_took_task or ap_overtake_style_applied) and (rx ~= 0.0 or ry ~= 0.0) then
+        issue_autopilot_to_coord(veh, rx, ry, rz, pace, base_style, no_limit)
     end
-    try_call("TASK::SET_DRIVE_TASK_DRIVING_STYLE", "h,i32->", me, gps_flags)
-    try_call("TASK::SET_DRIVE_TASK_CRUISE_SPEED", "h,f32->", me, pace)
     rt.ap_last_cruise_pace = pace
+    rt.ap_cruise_sync_at_ms = now_ms + 2000.0
     ap_overtake_took_task = false
     ap_overtake_style_applied = false
     ap_overtake_goal_x, ap_overtake_goal_y = nil, nil
@@ -1264,6 +1270,13 @@ local function stop_overtake(me: string?, veh: string?, reason: string?)
     ap_overtake_holding_lane = false
     rt.ap_overtake_ready_side = 0
     rt.ap_overtake_ready_since_ms = -1.0
+    local st_rst: any = state
+    st_rst.race_onc_on = false
+    st_rst.race_onc_clear_at_ms = 0.0
+    st_rst.race_onc_flip_at_ms = 0.0
+    st_rst.vis_ov_armed_until_ms = 0.0
+    st_rst.vis_ov_hold_until_ms = 0.0
+    st_rst.vis_ov_max_until_ms = 0.0
     ap_overtake_clear_at_ms = 0.0
     ap_overtake_stall_since_ms = -1.0
     ap_overtake_switches = 0
@@ -1714,21 +1727,7 @@ local function update_corner_push(me: string, veh: string, speed: number): boole
     local base_style = AP_GPS_STYLES[ap_speed_mode] or CRUISE_STYLE
     local pass_style = bit32.bor(bit32.band(base_style, bit32.bnot(0x1)), 0x40004)
     local pace = math.min(ap_live_pace(veh, ap_speed_mode), 11.1)
-    try_call("VEHICLE::_ALLOW_AUTOPILOT_FOR_VEHICLE", "h,b->", veh, true)
-    local ok_ap = try_call(
-        "TASK::_TASK_VEHICLE_AUTOPILOT_MISSION_COORS_TARGET",
-        "h,v3,f32,i32,i32,f32->",
-        veh,
-        dx,
-        dy,
-        dz,
-        pace,
-        pass_style,
-        AUTOPILOT_MISSION,
-        AUTOPILOT_STOP_RANGE
-    )
-    try_call("VEHICLE::_SET_AUTOPILOT_ACTIVE", "h,b->", veh, true)
-    try_call("TASK::_REQUEST_AUTOPILOT_DRIVE_FLAG", "h,b->", veh, AP_MODE_NO_LIMIT[ap_speed_mode])
+    local ok_ap = issue_autopilot_to_coord(veh, dx, dy, dz, pace, pass_style, AP_MODE_NO_LIMIT[ap_speed_mode])
     if ok_ap then
         ap_overtake_took_task = true
         rt.ap_corner_push_active = true
@@ -1843,15 +1842,8 @@ local function update_smart_overtake(me: string, veh: string, _wheel_speed: numb
                 stop_overtake(me, veh, "timeout")
                 return 0.0
             end
-            -- Keep AI cruise pace synced to live road limit changes while holding lane.
+            -- Keep low-pace check active while holding lane (power taper handles live speed caps cleanly).
             local want_pace = ap_live_pace(veh, ap_speed_mode)
-            if now_ms >= rt.ap_cruise_sync_at_ms then
-                rt.ap_cruise_sync_at_ms = now_ms + 500.0
-                if rt.ap_last_cruise_pace < 0.0 or math.abs(want_pace - rt.ap_last_cruise_pace) >= 1.5 then
-                    try_call("TASK::SET_DRIVE_TASK_CRUISE_SPEED", "h,f32->", me, want_pace)
-                    rt.ap_last_cruise_pace = want_pace
-                end
-            end
             -- Empty-road low-pace guard (catches 20-40 km/h slowdowns in holding_lane).
             if ad > 35.0 and my_speed < want_pace * 0.55 then
                 if st.hold_low_since_ms < 0.0 then
@@ -2199,6 +2191,13 @@ local function reset_ap_state()
     ap_overtake_holding_lane = false
     rt.ap_overtake_ready_side = 0
     rt.ap_overtake_ready_since_ms = -1.0
+    local st_rst: any = state
+    st_rst.race_onc_on = false
+    st_rst.race_onc_clear_at_ms = 0.0
+    st_rst.race_onc_flip_at_ms = 0.0
+    st_rst.vis_ov_armed_until_ms = 0.0
+    st_rst.vis_ov_hold_until_ms = 0.0
+    st_rst.vis_ov_max_until_ms = 0.0
     ap_overtake_started_ms = 0.0
     ap_overtake_clear_at_ms = 0.0
     ap_overtake_style_applied = false
@@ -2328,24 +2327,22 @@ local function give_drive_task(me: string, veh: string, dest_x: number, dest_y: 
     end
 
     if use_gps then
-        local gps_flags = bit32.bor(AP_GPS_STYLES[mode] or CRUISE_STYLE, K_GPS_ROUTE)
-        try_call("VEHICLE::_SET_AUTOPILOT_ACTIVE", "h,b->", veh, false)
-        try_call("TASK::_REQUEST_AUTOPILOT_DRIVE_FLAG", "h,b->", veh, no_limit)
-        local ok_w = try_call("TASK::TASK_VEHICLE_DRIVE_WANDER", "h,h,f32,i32,b->", me, veh, pace, gps_flags, true)
-        if ok_w then
-            try_call("TASK::SET_DRIVE_TASK_DRIVING_STYLE", "h,i32->", me, gps_flags)
-            try_call("TASK::SET_DRIVE_TASK_CRUISE_SPEED", "h,f32->", me, pace)
+        local style_num = AP_GPS_STYLES[mode] or CRUISE_STYLE
+        local full_style = bit32.bor(style_num, K_GPS_ROUTE)
+        local ok_at = issue_autopilot_to_coord(veh, dest_x, dest_y, dest_z, pace, style_num, no_limit)
+        if ok_at then
             rt.ap_last_cruise_pace = pace
+            rt.ap_cruise_sync_at_ms = now_ms + 2000.0
             ap_using_gps = true
             vise.log(string.format(
-                "fsd: gps_cruise -> (%.1f, %.1f, %.1f) src=%s mode=%s pace=%.1f flags=0x%X aggr=%.2f",
+                "fsd: autopilot_cruise -> (%.1f, %.1f, %.1f) src=%s mode=%s pace=%.1f style=0x%016X aggr=%.2f",
                 dest_x,
                 dest_y,
                 dest_z,
                 dest_src or "reissue",
                 AP_MODE_NAMES[mode],
                 pace,
-                gps_flags,
+                full_style,
                 AP_MODE_AGGR[mode] or 0.0
             ))
             return true
@@ -2723,12 +2720,9 @@ local function drive(dt: number)
                 try_call("TASK::SET_DRIVE_TASK_CRUISE_SPEED", "h,f32->", me, pace)
             end
         elseif veh ~= nil and mode_switched then
-            -- Clean restart on mode switch (same as quick off -> on) so nothing carries over from the previous mode.
+            -- Replace the active vehicle autopilot mission directly (skip CLEAR_PED_TASKS so task_active stays true).
             reset_ap_state()
             set_ap_blinker(veh, 0)
-            try_call("TASK::_REQUEST_AUTOPILOT_DRIVE_FLAG", "h,b->", veh, false)
-            try_call("VEHICLE::_SET_AUTOPILOT_ACTIVE", "h,b->", veh, false)
-            try_call("TASK::CLEAR_PED_TASKS", "h,b->", me, true)
             local ok_wc, wx, wy, wz, dest_slot, dest_src = get_destination_coords(veh)
             if ok_wc and is_finite(wx) and is_finite(wy) and is_finite(wz) then
                 local ok_pos, cx, cy, cz = try_call("ENTITY::GET_ENTITY_COORDS", "h,b->v3", veh, true)
@@ -2867,16 +2861,18 @@ local function drive(dt: number)
                             -- Un-latch slow zone if true remaining route grows past 100 m (e.g. overpass/detour).
                             if ap_slow_zone and left > 100.0 then
                                 ap_slow_zone = false
-                                if ap_using_gps then
+                                if ap_using_gps and ap_dest_x ~= nil and ap_dest_y ~= nil and ap_dest_z ~= nil then
                                     local want_pace = ap_live_pace(veh, ap_speed_mode)
-                                    try_call("TASK::SET_DRIVE_TASK_CRUISE_SPEED", "h,f32->", me, want_pace)
+                                    issue_autopilot_to_coord(veh, ap_dest_x, ap_dest_y, ap_dest_z, want_pace, AP_GPS_STYLES[ap_speed_mode] or CRUISE_STYLE, AP_MODE_NO_LIMIT[ap_speed_mode])
                                     rt.ap_last_cruise_pace = want_pace
+                                    rt.ap_cruise_sync_at_ms = now_ms + 2000.0
                                 end
                             elseif not ap_slow_zone and left < AP_SLOW_ZONE_DIST and z_ok and AP_MODE_SPEEDS[ap_speed_mode] > AP_SLOW_ZONE_SPEED then
                                 ap_slow_zone = true
-                                if ap_using_gps then
-                                    try_call("TASK::SET_DRIVE_TASK_CRUISE_SPEED", "h,f32->", me, AP_SLOW_ZONE_SPEED)
+                                if ap_using_gps and ap_dest_x ~= nil and ap_dest_y ~= nil and ap_dest_z ~= nil then
+                                    issue_autopilot_to_coord(veh, ap_dest_x, ap_dest_y, ap_dest_z, AP_SLOW_ZONE_SPEED, AP_GPS_STYLES[ap_speed_mode] or CRUISE_STYLE, AP_MODE_NO_LIMIT[ap_speed_mode])
                                     rt.ap_last_cruise_pace = AP_SLOW_ZONE_SPEED
+                                    rt.ap_cruise_sync_at_ms = now_ms + 2000.0
                                 end
                             end
 
@@ -3039,17 +3035,175 @@ local function drive(dt: number)
     local ok_spd, speed_raw = try_call("ENTITY::GET_ENTITY_SPEED", "h->f32", veh)
     local speed = if ok_spd and is_finite(speed_raw) then speed_raw else 0.0
 
-    -- Smart overtaking powered by fsd-radar.asi (runs for all 4 modes with each mode's rules).
+local function update_race_oncoming_guard(veh: string, _wheel_speed: number)
+    local st: any = state
+    local is_on = st.race_onc_on == true
+    local base_style = AP_GPS_STYLES[ap_speed_mode] or CRUISE_STYLE
+    local dx = ap_dest_x or ap_wp_x
+    local dy = ap_dest_y or ap_wp_y
+    local dz = ap_dest_z or ap_wp_z
+
+    local function set_onc(on_flag: boolean, reason: string, ad_v: number?, as_v: number?, my_v: number?)
+        if on_flag == (st.race_onc_on == true) then
+            return
+        end
+        if dx == nil or dy == nil or dz == nil then
+            st.race_onc_on = false
+            return
+        end
+        local want_style = if on_flag then bit32.bor(base_style, 0x200) else base_style
+        local pace = ap_live_pace(veh, ap_speed_mode)
+        issue_autopilot_to_coord(veh, dx, dy, dz, pace, want_style, AP_MODE_NO_LIMIT[ap_speed_mode])
+        rt.ap_last_cruise_pace = pace
+        rt.ap_cruise_sync_at_ms = now_ms + 2000.0
+        st.race_onc_on = on_flag
+        st.race_onc_flip_at_ms = now_ms
+        if on_flag then
+            st.race_onc_clear_at_ms = 0.0
+            vise.log(string.format(
+                "fsd: race oncoming 0x200 ON (ahead=%.0fm/%.0fkmh me=%.0fkmh)",
+                ad_v or 0.0,
+                (as_v or 0.0) * 3.6,
+                (my_v or 0.0) * 3.6
+            ))
+        else
+            vise.log("fsd: race oncoming 0x200 OFF (" .. reason .. ")")
+        end
+    end
+
+    if not cfg.overtake or ap_speed_mode ~= 4 or not ap_using_gps or state.kind == 3 or ap_parking or ap_slow_zone or not radar_fresh() then
+        if is_on then
+            set_onc(false, if not cfg.overtake then "disabled" elseif not radar_fresh() then "stale_radar" else "mode_guard")
+        end
+        return
+    end
+
+    local my_speed = rnum("spd", 0.0)
+    local ad = rgap("ag", "ad", 4.8)
+    local as = rnum("as", 0.0)
+    local left_ok, left_onc = lane_is_safe(1, my_speed, as, true, veh, not is_on)
+
+    if is_on then
+        -- Immediate off if oncoming appears, blind spot fills, or approaching a turn.
+        if not left_ok then
+            set_onc(false, if left_onc then "oncoming" else "lane_blocked")
+            return
+        end
+        local exit_dir, _, exit_dist = get_upcoming_gps_turn(veh, my_speed, 20.0)
+        local close_exit_m = clamp(32.0 + my_speed * 1.4, 38.0, 82.0)
+        if exit_dir ~= 0 and exit_dist <= close_exit_m then
+            set_onc(false, "gps_turn")
+            return
+        end
+        if ad >= 40.0 then
+            if (st.race_onc_clear_at_ms or 0.0) <= 0.0 then
+                st.race_onc_clear_at_ms = now_ms + 1500.0
+            elseif now_ms >= st.race_onc_clear_at_ms then
+                set_onc(false, "clear")
+            end
+        else
+            st.race_onc_clear_at_ms = 0.0
+        end
+        return
+    end
+
+    -- Turn 0x200 ON only when closing on a slower car, far from a turn, and oncoming is generously clear.
+    if (now_ms - (st.race_onc_flip_at_ms or 0.0)) < 400.0 then
+        return
+    end
+    if my_speed > 6.0 and ad < 40.0 and as < my_speed - 2.0 and left_ok then
+        local exit_dir, _, exit_dist = get_upcoming_gps_turn(veh, my_speed, 20.0)
+        local near_dir, near_ang = cached_near_gps_turn(veh, my_speed)
+        if near_dir ~= 0 and near_ang >= 20.0 then
+            exit_dir = near_dir
+            exit_dist = 0.0
+        end
+        local close_exit_m = clamp(32.0 + my_speed * 1.4, 38.0, 82.0)
+        if exit_dir == 0 or exit_dist > close_exit_m then
+            set_onc(true, "clear", ad, as, my_speed)
+        end
+    end
+end
+
+local function update_visual_overtake(_veh: string, _wheel_speed: number)
+    -- Pure UI/blinker detector for native autopilot overtakes (never touches steering or tasks).
+    local st: any = state
+    if not radar_fresh() or not ap_using_gps or state.kind == 3 or ap_parking or ap_slow_zone or ap_radar == nil then
+        ap_overtake_dir = 0
+        ap_overtake_holding_lane = false
+        st.vis_ov_armed_until_ms = 0.0
+        st.vis_ov_hold_until_ms = 0.0
+        st.vis_ov_max_until_ms = 0.0
+        return
+    end
+    local my_speed = rnum("spd", 0.0)
+    local ad = rgap("ag", "ad", 4.8)
+    local as = rnum("as", 0.0)
+
+    -- Arm only when closing on a slower vehicle directly ahead (avoids triggering on normal highway passing).
+    if my_speed > 6.5 and ad < 38.0 and as >= 0.0 and as < my_speed - 2.0 then
+        st.vis_ov_armed_until_ms = now_ms + 4000.0
+    end
+
+    local side_dir = 0
+    local cars = ap_radar.cars
+    if type(cars) == "table" then
+        local best_fwd = 999.0
+        for _, c in ipairs(cars) do
+            if type(c) == "table" and #c >= 4 and (tonumber(c[4]) or 0) == 1 then
+                local fwd = tonumber(c[1]) or 999.0
+                local lat = tonumber(c[2]) or 0.0
+                if fwd >= -2.5 and fwd <= 26.0 then
+                    if lat >= 1.6 and lat <= 5.2 and fwd < best_fwd then
+                        best_fwd = fwd
+                        side_dir = 1 -- slower car on our right -> we are passing LEFT
+                    elseif lat <= -1.6 and lat >= -5.2 and fwd < best_fwd then
+                        best_fwd = fwd
+                        side_dir = -1 -- slower car on our left -> we are passing RIGHT
+                    end
+                end
+            end
+        end
+    end
+
+    if ap_overtake_dir ~= 0 then
+        local timed_out = (st.vis_ov_max_until_ms or 0.0) > 0.0 and now_ms >= st.vis_ov_max_until_ms
+        local min_done = now_ms >= (st.vis_ov_hold_until_ms or 0.0)
+        if timed_out or (min_done and side_dir == 0 and ad >= 35.0) or my_speed < 4.0 then
+            ap_overtake_dir = 0
+            ap_overtake_holding_lane = false
+            st.vis_ov_hold_until_ms = 0.0
+            st.vis_ov_max_until_ms = 0.0
+        elseif side_dir ~= 0 then
+            ap_overtake_dir = side_dir
+        end
+        return
+    end
+
+    if side_dir ~= 0 and my_speed > 6.5 and now_ms <= (st.vis_ov_armed_until_ms or 0.0) then
+        ap_overtake_dir = side_dir
+        ap_overtake_holding_lane = false
+        st.vis_ov_hold_until_ms = now_ms + 1200.0
+        st.vis_ov_max_until_ms = now_ms + 6000.0
+        if cfg.debug_log then
+            vise.log(string.format("fsd: visual overtake %s", if side_dir == 1 then "left" else "right"))
+        end
+    end
+end
+
+    -- Native vehicle autopilot handles lane changes; cfg.overtake toggles radar-guarded oncoming permission (0x200) in Race.
     if state.auto == 2 and not ap_parking and on and state.kind ~= 3 then
         local pushing_corner = update_corner_push(me, veh, speed)
         if not pushing_corner then
             if cfg.overtake then
-                update_smart_overtake(me, veh, speed)
-            elseif ap_overtake_dir ~= 0 or ap_overtake_style_applied then
-                stop_overtake(me, veh, "disabled")
+                update_race_oncoming_guard(veh, speed)
+            elseif (state :: any).race_onc_on == true then
+                update_race_oncoming_guard(veh, speed) -- safely clears 0x200 if toggled off mid-cruise
             end
+            update_visual_overtake(veh, speed)
         end
-    elseif ap_overtake_dir ~= 0 or ap_overtake_style_applied or rt.ap_corner_push_active then
+    elseif ap_overtake_dir ~= 0 or ap_overtake_style_applied or rt.ap_corner_push_active or ((state :: any).race_onc_on == true) then
+        (state :: any).race_onc_on = false
         stop_corner_push(me, veh, nil)
         stop_overtake(me, veh, nil)
     end
@@ -3085,12 +3239,14 @@ local function drive(dt: number)
             -- Gentle power taper (never hard-chops throttle at the ceiling -> no exhaust backfire spasms).
             share = clamp((ap_cap + 1.0 - speed) / 6.0, 0.25, 1.0)
         end
-        -- Sync AI cruise speed as the road limit changes between city streets and highways.
-        if ap_using_gps and not ap_slow_zone and not ap_overtake_took_task and now_ms >= rt.ap_cruise_sync_at_ms then
-            rt.ap_cruise_sync_at_ms = now_ms + 500.0
+        -- Sync vehicle autopilot pace only on meaningful road-limit shifts (>= 3 m/s, 2 s cooldown).
+        if ap_using_gps and not ap_slow_zone and not ap_overtake_took_task and ((state :: any).race_onc_on ~= true)
+            and now_ms >= rt.ap_cruise_sync_at_ms
+            and ap_dest_x ~= nil and ap_dest_y ~= nil and ap_dest_z ~= nil then
+            rt.ap_cruise_sync_at_ms = now_ms + 2000.0
             local want_pace = ap_live_pace(veh, ap_speed_mode)
-            if rt.ap_last_cruise_pace < 0.0 or math.abs(want_pace - rt.ap_last_cruise_pace) >= 1.5 then
-                try_call("TASK::SET_DRIVE_TASK_CRUISE_SPEED", "h,f32->", me, want_pace)
+            if rt.ap_last_cruise_pace < 0.0 or math.abs(want_pace - rt.ap_last_cruise_pace) >= 3.0 then
+                issue_autopilot_to_coord(veh, ap_dest_x, ap_dest_y, ap_dest_z, want_pace, AP_GPS_STYLES[ap_speed_mode] or CRUISE_STYLE, AP_MODE_NO_LIMIT[ap_speed_mode])
                 rt.ap_last_cruise_pace = want_pace
             end
         end
@@ -3497,7 +3653,7 @@ local function drive(dt: number)
 end
 
 -- ---- lifecycle & Coil FSD event-bus bridge ----------------------------------------------------------------
-vise.log("fsd: Coil FSD v1.0 loaded (F1 panel | LB+D-Pad L/R or Numpad 1 | W/S or LT/RT to cancel)")
+vise.log("fsd: Coil FSD v1.0.1 loaded (F1 panel | LB+D-Pad L/R or Numpad 1 | W/S or LT/RT to cancel)")
 
 local function cycle_autodrive(dir: number)
     if not cfg.on then

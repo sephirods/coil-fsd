@@ -687,7 +687,7 @@ local function draw_toggle_pill(x, y, on_val: boolean)
 end
 
 local function state_rgb(sid: string): (number, number, number)
-    if sid == "light" then return 0.96, 0.62, 0.04
+    if sid == "light" or sid == "overtake" then return 0.96, 0.62, 0.04
     elseif sid == "oncoming" then return 0.94, 0.27, 0.27
     elseif sid == "parking" then return 0.13, 0.77, 0.37
     elseif sid == "off" then return 0.39, 0.45, 0.55
@@ -901,16 +901,6 @@ local function draw_radar_box(ox, oy, rw, rh, dt: number)
         end
     end
 
-    -- Ensure the overtake target lane is always rendered so the dashed amber S-curve sits ON the road.
-    local ov_left_lane = (B.get_ui_status_id() == "overtake" and B.get_ap_overtake_dir() >= 0)
-    local ov_right_lane = (B.get_ui_status_id() == "overtake" and B.get_ap_overtake_dir() < 0)
-    if ov_left_lane and left_same == 0 and not show_oncoming then
-        show_oncoming = true
-    end
-    if ov_right_lane and right_same == 0 then
-        right_same = 1
-    end
-
     -- Build asphalt strips & lane markings around ego lane (0.0).
     local road_strips = {}
     if show_oncoming then table.insert(road_strips, -(left_same + 1) * 3.6) end
@@ -994,7 +984,7 @@ local function draw_radar_box(ox, oy, rw, rh, dt: number)
     if B.state.auto == 2 then
         -- 1. Main GPS ribbon always stays centered on the real GPS route (only shifts slightly for parking).
         local max_s = if B.get_ui_status_id() == "light" then 14.5 elseif B.get_ui_status_id() == "parking" then 26.0 else 60.0
-        local rr, rg, rb = state_rgb(if B.get_ui_status_id() == "overtake" then "cruise" else B.get_ui_status_id())
+        local rr, rg, rb = state_rgb(B.get_ui_status_id())
         local prev_lx, prev_ly, prev_rx, prev_ry = nil, nil, nil, nil
         for s_m = 0.0, max_s, 2.5 do
             local shift = 0.0
@@ -1024,37 +1014,27 @@ local function draw_radar_box(ox, oy, rw, rh, dt: number)
             end
         end
 
-        -- 2. Secondary thinner dashed amber S-curve centered cleanly in the target adjacent lane.
+        -- 2. Clean pulsing amber arrow in front of ego car showing overtake direction.
         if B.get_ui_status_id() == "overtake" then
-            local ov_side = if B.get_ap_overtake_dir() >= 0 then -3.6 else 3.6
-            local lf = B.clamp(lead_fwd or 22.0, 10.0, 34.0)
-            local out_end = B.clamp(lf * 0.68, 9.0, 19.0)
-            local back_start = B.clamp(lf + 8.0, out_end + 8.0, 38.0)
-            local back_end = B.clamp(back_start + 15.0, back_start + 10.0, 56.0)
-            local dash_idx = 0
-            local prev_x, prev_y = nil, nil
-            for s_m = 0.0, back_end, 2.0 do
-                local shift = 0.0
-                if s_m <= out_end then
-                    local k = B.clamp((s_m - 2.0) / math.max(1.0, out_end - 2.0), 0.0, 1.0)
-                    shift = ov_side * k * k * (3.0 - 2.0 * k)
-                elseif s_m <= back_start then
-                    shift = ov_side
-                elseif s_m < back_end then
-                    local k = B.clamp((s_m - back_start) / math.max(1.0, back_end - back_start), 0.0, 1.0)
-                    shift = ov_side * (1.0 - k * k * (3.0 - 2.0 * k))
-                end
-                local cf, cl, nf, nl = curve_frame_at(s_m)
-                if cf >= -1.0 then
-                    local px, py, sc = proj(cl + nl * shift, cf + nf * shift + EGO_PROJ_FWD)
-                    if prev_x ~= nil and (dash_idx % 2) == 0 then
-                        vise.ui.draw_line(prev_x, prev_y, px, py, 0.98, 0.68, 0.14, 0.92, math.max(1.6, 2.6 * sc))
-                    end
-                    prev_x, prev_y = px, py
-                    dash_idx += 1
-                else
-                    prev_x, prev_y = nil, nil
-                end
+            local ov_sign = if B.get_ap_overtake_dir() >= 0 then -1.0 else 1.0
+            local pulse = 0.72 + 0.28 * math.sin(B.get_now_ms() * 0.008)
+            local ax0, ay0, sc0 = proj(ov_sign * 0.15, 2.8 + EGO_PROJ_FWD)
+            local ax1, ay1, sc1 = proj(ov_sign * 1.45, 7.6 + EGO_PROJ_FWD)
+            -- Soft halo + crisp shaft
+            vise.ui.draw_line(ax0, ay0, ax1, ay1, 0.98, 0.72, 0.16, 0.28 * pulse, math.max(5.0, 8.5 * sc0))
+            vise.ui.draw_line(ax0, ay0, ax1, ay1, 1.00, 0.80, 0.24, 0.96 * pulse, math.max(2.2, 3.4 * sc0))
+            -- Arrowhead chevron aligned with screen-space vector (ax0,ay0) -> (ax1,ay1)
+            local vx, vy = ax1 - ax0, ay1 - ay0
+            local vlen = math.sqrt(vx * vx + vy * vy)
+            if vlen > 2.0 then
+                local ux, uy = vx / vlen, vy / vlen
+                local px, py = -uy, ux
+                local head_len = math.max(7.0, 11.5 * sc1)
+                local head_w = math.max(5.0, 8.0 * sc1)
+                local wx1, wy1 = ax1 - ux * head_len + px * head_w, ay1 - uy * head_len + py * head_w
+                local wx2, wy2 = ax1 - ux * head_len - px * head_w, ay1 - uy * head_len - py * head_w
+                vise.ui.draw_line(ax1, ay1, wx1, wy1, 1.00, 0.80, 0.24, 0.96 * pulse, math.max(2.2, 3.2 * sc1))
+                vise.ui.draw_line(ax1, ay1, wx2, wy2, 1.00, 0.80, 0.24, 0.96 * pulse, math.max(2.2, 3.2 * sc1))
             end
         end
 
@@ -1390,11 +1370,11 @@ vise.ui.on_hud(function()
 
     draw_glass(px, py, pw, ph, 22.0, alpha)
 
-    -- Header: Coil spiral + Coil FSD v1.0 + close key chip
+    -- Header: Coil spiral + Coil FSD v1.0.1 + close key chip
     draw_circle_filled(px + 32, py + 30, 17.0, 0.24, 0.42, 0.88, 0.22)
     draw_circle_outline(px + 32, py + 30, 17.0, 0.38, 0.65, 0.98, 0.52, 1.0, 24)
     draw_coil_spiral(px + 32, py + 30, 19.0)
-    vise.ui.draw_text(px + 58, py + 13, "Coil FSD  v1.0", 1.0, 1.0, 1.0, 1.0)
+    vise.ui.draw_text(px + 58, py + 13, "Coil FSD  v1.0.1", 1.0, 1.0, 1.0, 1.0)
     vise.ui.draw_text(px + 58, py + 32, "Full Self-Driving · VISE", 0.55, 0.59, 0.65, 1.0)
 
     local close_txt = vk_label(B.cfg.menu_vk)
@@ -1499,7 +1479,7 @@ vise.ui.on_hud(function()
         }
         vise.ui.draw_text(px + 20, ry, mdescs[B.clamp(B.get_ap_speed_mode(), 1, 4)], 0.56, 0.62, 0.72, 1.0)
         ry += 20
-        if toggle_row(3, if es then "Adelantamiento inteligente" else "Smart overtaking", if es then "Adelanta con radar despejado" else "Radar-checked lane passes", B.cfg.overtake) then
+        if toggle_row(3, if es then "Adelantamiento inteligente" else "Smart overtaking", if es then "Carril contrario en Race bajo radar" else "Race oncoming lane guard (radar)", B.cfg.overtake) then
             ui_sel = 3; ui_activate_row(1, 3, 0)
         end
         if toggle_row(4, if es then "Anti-derrape en GPS" else "Anti-drift on GPS", if es then "Solo mientras conduce FSD" else "Active only while FSD drives", B.cfg.antidrift) then
