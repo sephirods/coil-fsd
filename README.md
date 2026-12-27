@@ -124,7 +124,7 @@ Every key and controller button can be remapped inside **`F1 → Controls`**.
 
 ### Architecture
 
-- **`plugins/fsd_radar.cpp` (`fsd-radar.asi`)** — Read-only C++20 VISE plugin (`KERNEL32.dll`, `USER32.dll`, UCRT only). **Zero D3D12 / DXGI / MinHook hooks** and zero game memory writes, so it is safe alongside DLSS, XeSS, FSR, and Frame Generation `2x+`.
+- **`plugins/fsd_radar.cpp` (`fsd-radar.asi`)** — Read-only C++20 VISE plugin (`KERNEL32.dll`, `USER32.dll`, `WS2_32.dll`, UCRT only). **Zero D3D12 / DXGI / MinHook hooks** and zero game memory writes, so it is safe alongside DLSS, XeSS, FSR, and Frame Generation `2x+`.
   - `fsd:radar` (10 Hz): full vehicle-pool & on-foot ped-pool (`0x0ABB6918`) scan, pitch-compensated bridge/underpass vertical filter, real bounding-box width & length, dynamic rear blind-spot margin, NPC turn-signal state, up to 16 closest vehicles (lead car guaranteed), and up to 14 closest on-foot pedestrians (filtering seated occupants).
   - `fsd:gps` (10 Hz): direct read-only GPS manager reader (`Slot 0` waypoint / `Slot 1` mission, skips `RydeMe` Slot 2 and race through-points), ordered local curve ahead, local sharp-bend detector, remaining arc-length, and native turn-by-turn instructions.
   - `fsd:roads` (10 Hz, queried ~4 Hz): current road lane count (`PATH::GET_NTH_CLOSEST_VEHICLE_NODE_ID_WITH_HEADING`) stabilized over 6 consecutive readings.
@@ -139,7 +139,7 @@ Requires MinGW-w64 (`g++-mingw-w64-x86-64`):
 ```bash
 x86_64-w64-mingw32-g++ -std=c++20 -O2 -Wall -Wextra -shared \
   -static -static-libgcc -static-libstdc++ \
-  -Iplugins plugins/fsd_radar.cpp -luser32 -o fsd-radar.asi
+  -Iplugins plugins/fsd_radar.cpp -luser32 -lws2_32 -o fsd-radar.asi
 ```
 
 Releases are built and packaged automatically by GitHub Actions (`.github/workflows/release.yml`) when pushing a `v*` tag.
@@ -148,6 +148,7 @@ Releases are built and packaged automatically by GitHub Actions (`.github/workfl
 
 Licensed under the [MIT License](LICENSE). Built with gratitude on community research:
 
+- [VantageXV/glass-car-screen](https://github.com/VantageXV/glass-car-screen) (`car_screen.h`, *"Free to use, change and ship"*) — optional dashboard touchscreen bridge & app API (Glass Car Screen itself is GPL-3.0-or-later and not bundled).
 - [EraSoftware/AutoDriveUnlocked](https://github.com/EraSoftware/AutoDriveUnlocked) (Polaris, MIT) — aircraft, boat water-snapping, stuck-watch/curve-lookahead, and chunked radar/velocity-tracking design.
 - [mirrox1337/better-driving](https://github.com/mirrox1337/better-driving) (MIT) — original base autopilot concept.
 - [letilav0/VISE](https://github.com/letilav0/VISE) (MIT) — script host ABI and DX12 ImGui HUD bridge.

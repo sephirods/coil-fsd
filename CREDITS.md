@@ -1,6 +1,6 @@
 # Credits & Attribution
 
-Coil FSD v2.0.0 is licensed under the [MIT License](LICENSE).
+Coil FSD v2.1.0 is licensed under the [MIT License](LICENSE).
 
 ## Primary Authors
 
@@ -8,6 +8,7 @@ Coil FSD v2.0.0 is licensed under the [MIT License](LICENSE).
 
 ## Third-Party Open-Source Credits (MIT)
 
+- **[VantageXV/glass-car-screen](https://github.com/VantageXV/glass-car-screen)** (`car_screen.h` single-file bridge, *"Free to use, change and ship"*) — Optional dashboard touchscreen integration in `v2.1.0` (Coil FSD ships only the free `car_screen.h` header and our own original offline HTML app; Glass Car Screen itself is GPL-3.0-or-later and is **not** bundled).
 - **[EraSoftware/AutoDriveUnlocked](https://github.com/EraSoftware/AutoDriveUnlocked)** (Polaris, MIT License) — Research and adapted concepts for Coil FSD `v2.0.0`:
   - Helicopter and plane mission cruise speeds and arrival radii
   - Boat open-water / `waterNear` ring snapping pattern
