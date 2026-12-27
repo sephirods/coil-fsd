@@ -77,6 +77,12 @@ Drive across Vice City without touching the wheel. **Coil FSD** is a standalone 
 
 > **Optional — Glass Car Screen dashboard app:**
 > If you also use [Glass Car Screen](https://github.com/VantageXV/glass-car-screen), download **`CoilFSD-GlassCarScreen-v2.1.0.zip`** from the release and extract it into your `car-screen/apps/` folder (creates `car-screen/apps/coil-fsd/`). If you don't use Glass Car Screen, skip it — Coil FSD works identically without it.
+>
+> *Supported Glass Car Screen vehicles (engine running):* **Benefactor Dubsta**, **Obey Animus**, **Benefactor Schafter S**, and **Enus Paragon**.
+
+| Cockpit View (Unzoomed) | Dashboard View (Zoomed — `F2` / `LB + RB`) |
+| :---: | :---: |
+| ![Glass Car Screen cockpit wide](docs/images/glass_dashboard_wide.jpg) | ![Glass Car Screen zoomed live overtaking](docs/images/glass_dashboard_zoom.jpg) |
 
 ---
 
