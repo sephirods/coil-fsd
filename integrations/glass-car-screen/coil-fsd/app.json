@@ -1,0 +1,10 @@
+{
+  "id": "coil-fsd",
+  "name": "Coil FSD",
+  "author": "sephirods",
+  "about": "Live FSD lane view and quick autopilot controls for Coil FSD.",
+  "version": "2.0.1",
+  "icon": "target",
+  "color": "#4c9dff",
+  "page": "index.html"
+}

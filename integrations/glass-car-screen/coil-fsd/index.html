@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>Coil FSD</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="app" class="app state-waiting" data-kind="1">
+    <!-- Live Spatial Visualization Stage -->
+    <section class="stage" aria-label="Live driving view">
+      <canvas id="fsd-canvas" aria-hidden="true"></canvas>
+
+      <!-- Top-left: Turn guidance (hidden when no active turn/route) -->
+      <div id="nav-card" class="hud-chip nav-card hidden" role="status" aria-live="polite">
+        <div id="nav-icon" class="nav-icon" aria-hidden="true"></div>
+        <div class="nav-text">
+          <div id="nav-dist" class="nav-dist tabular">--</div>
+          <div id="nav-label" class="nav-label">Continue</div>
+        </div>
+      </div>
+
+      <!-- Top-right: Speed, speed-limit sign, remaining distance -->
+      <div class="speed-cluster" aria-label="Speed and route distance">
+        <div class="speed-row">
+          <div class="speed-block">
+            <span id="spd-val" class="spd-val tabular">0</span>
+            <span id="spd-unit" class="spd-unit">km/h</span>
+          </div>
+          <div id="limit-sign" class="limit-sign hidden" aria-label="Speed limit">
+            <span id="limit-cap" class="limit-cap">LIMIT</span>
+            <span id="limit-val" class="limit-val tabular">--</span>
+          </div>
+        </div>
+        <div id="rem-pill" class="rem-pill hidden tabular">
+          <span id="rem-val">--</span>
+        </div>
+      </div>
+
+      <!-- Bottom-left: Primary status badge -->
+      <div class="stage-bottom">
+        <div id="status-badge" class="status-badge">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="status-text">Waiting for Coil FSD</span>
+        </div>
+
+        <!-- Bottom-right: Compact telemetry chip (gap / alt / heading / ped warning) -->
+        <div id="meta-chip" class="hud-chip meta-chip tabular hidden"></div>
+      </div>
+    </section>
+
+    <!-- Control Rail / Deck -->
+    <aside class="controls" aria-label="Coil FSD controls">
+      <header class="brand-row">
+        <div class="brand-id">
+          <svg class="coil-mark" viewBox="0 0 28 28" fill="none" aria-hidden="true">
+            <circle cx="14" cy="14" r="11" stroke="currentColor" stroke-width="2" opacity="0.28"/>
+            <path d="M14 5.5a8.5 8.5 0 1 1-7.4 4.3" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"/>
+            <path d="M14 9.5a4.5 4.5 0 1 1-3.9 2.3" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>
+            <circle cx="14" cy="14" r="1.8" fill="currentColor"/>
+          </svg>
+          <div class="brand-titles">
+            <span class="brand-name">Coil FSD</span>
+            <span id="conn-label" class="conn-label">Standby</span>
+          </div>
+        </div>
+        <span id="vehicle-chip" class="vehicle-chip hidden">Car</span>
+      </header>
+
+      <!-- Big Primary Engage / Disengage Button -->
+      <button id="btn-toggle" class="btn-primary" type="button" aria-pressed="false" aria-disabled="true">
+        <svg class="wheel-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="2"/>
+          <circle cx="12" cy="12" r="2.2" stroke="currentColor" stroke-width="1.8"/>
+          <path d="M3.5 10.5h6.4m4.2 0h6.4M12 14.2v6.6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+        </svg>
+        <span id="toggle-label">Start FSD</span>
+      </button>
+
+      <!-- Mode Selector Pills (Street / Cruise / Fast / Race) -->
+      <div id="mode-group" class="mode-group" role="group" aria-label="Driving style">
+        <button class="mode-pill" type="button" data-mode="1" aria-pressed="false" aria-disabled="true">Street</button>
+        <button class="mode-pill" type="button" data-mode="2" aria-pressed="true" aria-disabled="true">Cruise</button>
+        <button class="mode-pill" type="button" data-mode="3" aria-pressed="false" aria-disabled="true">Fast</button>
+        <button class="mode-pill" type="button" data-mode="4" aria-pressed="false" aria-disabled="true">Race</button>
+      </div>
+
+      <!-- Compact Boat / Air Context Bar (shown instead of mode pills when kind 3/4/5) -->
+      <div id="craft-bar" class="craft-bar hidden">
+        <div class="craft-info">
+          <span id="craft-title" class="craft-title">Helicopter</span>
+          <span id="craft-sub" class="craft-sub tabular">--</span>
+        </div>
+        <button id="btn-heli-alt" class="craft-btn hidden tabular" type="button" aria-disabled="true">
+          <span id="heli-alt-label">Alt</span>
+          <strong id="heli-alt-val">80 m</strong>
+        </button>
+      </div>
+
+      <!-- Quick Toggles -->
+      <div id="toggle-grid" class="toggle-grid" role="group" aria-label="Driver assistance toggles">
+        <button id="tog-overtake" class="tog-btn" type="button" data-key="overtake" aria-pressed="true" aria-disabled="true">
+          <span id="lbl-overtake" class="tog-label">Smart overtaking</span>
+          <span class="tog-track" aria-hidden="true"><span class="tog-thumb"></span></span>
+        </button>
+        <button id="tog-antidrift" class="tog-btn" type="button" data-key="antidrift" aria-pressed="true" aria-disabled="true">
+          <span id="lbl-antidrift" class="tog-label">Anti-drift</span>
+          <span class="tog-track" aria-hidden="true"><span class="tog-thumb"></span></span>
+        </button>
+        <button id="tog-blinkers" class="tog-btn" type="button" data-key="blinkers" aria-pressed="true" aria-disabled="true">
+          <span id="lbl-blinkers" class="tog-label">Blinkers</span>
+          <span class="tog-track" aria-hidden="true"><span class="tog-thumb"></span></span>
+        </button>
+      </div>
+    </aside>
+  </div>
+
+  <script src="/car-screen.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

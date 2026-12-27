@@ -7,6 +7,8 @@
 //   Chunked 4 KB pool reads, strict vehicle pool header checks, two-anchor >=0.25 s velocity
 //   tracking (all_vehicles.h), and wrong-way route-projection bias (gps_line.h) are adapted from
 //   EraSoftware/AutoDriveUnlocked — Copyright (c) 2026 Polaris, MIT License.
+//   Optional Glass Car Screen bridge uses the free-to-use single-file plugins/car_screen.h
+//   (VantageXV/glass-car-screen, TCP 127.0.0.1:47818, zero hooks, non-blocking worker thread).
 //
 // Feasibility note (pilot.h / car_inputs.h):
 //   AutoDriveUnlocked's own-driver (pilot.h) requires car_inputs.h direct game-function control
@@ -19,6 +21,8 @@
 //     manager route curve ahead (~80 m, up to 24 ego-local [fwd,lat] points), nearest upcoming
 //     turn instruction (type == 2), remaining distance, slot index, and destination coords.
 //   * "fsd:mouse" (~30 Hz while panel is open): Win32 cursor pos & left button state for click/drag.
+//   * Optional Glass Car Screen bridge (id "coil-fsd"): forwards state JSON at ~10 Hz when
+//     connected and translates validated touchscreen commands back onto "fsd:cmd".
 
 #ifndef FSD_RADAR_TEST_ONLY
 #include "include/vise.h"
@@ -29,17 +33,22 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include "car_screen.h"
 #include <windows.h>
 #endif
 
 #include <algorithm>
+#include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstdarg>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -289,6 +298,152 @@ inline bool project_on_route(const std::vector<Vec3>& pts, const std::vector<flo
     return true;
 }
 
+inline bool json_skip_ws(const std::string& s, std::size_t& pos) noexcept {
+    while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r' || s[pos] == '\n')) ++pos;
+    return pos < s.size();
+}
+
+inline bool json_find_value(const std::string& obj, const char* key, std::size_t& out_pos) noexcept {
+    const std::string needle = std::string("\"") + key + "\"";
+    std::size_t p = 0u;
+    while ((p = obj.find(needle, p)) != std::string::npos) {
+        std::size_t q = p + needle.size();
+        if (!json_skip_ws(obj, q) || obj[q] != ':') {
+            p += needle.size();
+            continue;
+        }
+        ++q;
+        if (!json_skip_ws(obj, q)) return false;
+        out_pos = q;
+        return true;
+    }
+    return false;
+}
+
+inline bool json_parse_string(const std::string& obj, const char* key, std::string& out) noexcept {
+    std::size_t q = 0u;
+    if (!json_find_value(obj, key, q) || obj[q] != '"') return false;
+    ++q;
+    out.clear();
+    while (q < obj.size()) {
+        const char c = obj[q++];
+        if (c == '\\') {
+            if (q >= obj.size()) return false;
+            out.push_back(obj[q++]);
+            continue;
+        }
+        if (c == '"') return true;
+        if (static_cast<unsigned char>(c) < 0x20u) return false;
+        out.push_back(c);
+        if (out.size() > 64u) return false;
+    }
+    return false;
+}
+
+inline bool json_parse_bool(const std::string& obj, const char* key, bool& out) noexcept {
+    std::size_t q = 0u;
+    if (!json_find_value(obj, key, q)) return false;
+    if (obj.compare(q, 4u, "true") == 0) {
+        const std::size_t e = q + 4u;
+        if (e < obj.size() && std::isalnum(static_cast<unsigned char>(obj[e]))) return false;
+        out = true;
+        return true;
+    }
+    if (obj.compare(q, 5u, "false") == 0) {
+        const std::size_t e = q + 5u;
+        if (e < obj.size() && std::isalnum(static_cast<unsigned char>(obj[e]))) return false;
+        out = false;
+        return true;
+    }
+    return false;
+}
+
+inline bool json_parse_number(const std::string& obj, const char* key, double& out) noexcept {
+    std::size_t q = 0u;
+    if (!json_find_value(obj, key, q)) return false;
+    const char* start = obj.c_str() + q;
+    char* end = nullptr;
+    const double v = std::strtod(start, &end);
+    if (end == start || !std::isfinite(v)) return false;
+    if (*end != '\0' && *end != ',' && *end != '}' && *end != ' ' && *end != '\t' && *end != '\r' && *end != '\n') {
+        return false;
+    }
+    out = v;
+    return true;
+}
+
+// Translates a validated Glass Car Screen JSON line ({"op":"told","data":{...}} or raw {"cmd":...})
+// into a Coil FSD "fsd:cmd" JSON payload. Returns false for unknown/malformed/out-of-range lines.
+inline bool translate_gcs_cmd(const std::string& line, std::string& out_cmd, bool& out_want_sync) noexcept {
+    out_cmd.clear();
+    out_want_sync = false;
+    if (line.empty() || line.size() > 4096u) return false;
+
+    std::string op;
+    std::size_t payload_start = 0u;
+    std::size_t payload_len = line.size();
+    if (json_parse_string(line, "op", op)) {
+        if (op != "told") return false;
+        std::size_t data_pos = 0u;
+        if (!json_find_value(line, "data", data_pos) || line[data_pos] != '{') return false;
+        payload_start = data_pos;
+        payload_len = line.size() - data_pos;
+    }
+    const std::string data = line.substr(payload_start, payload_len);
+    std::string cmd;
+    if (!json_parse_string(data, "cmd", cmd)) return false;
+
+    if (cmd == "toggle" || cmd == "engage") {
+        out_cmd = "{\"cmd\":\"engage\"}";
+        return true;
+    }
+    if (cmd == "sync") {
+        out_cmd = "{\"cmd\":\"sync\"}";
+        out_want_sync = true;
+        return true;
+    }
+    if (cmd == "mode" || cmd == "set_mode") {
+        double mv = 0.0;
+        if (!json_parse_number(data, "mode", mv) && !json_parse_number(data, "val", mv)) return false;
+        const int mode = static_cast<int>(std::llround(mv));
+        if (std::fabs(mv - static_cast<double>(mode)) > 1e-4 || mode < 1 || mode > 4) return false;
+        char buf[64] = {};
+        std::snprintf(buf, sizeof(buf), "{\"cmd\":\"set_mode\",\"mode\":%d}", mode);
+        out_cmd = buf;
+        return true;
+    }
+    if (cmd == "overtake" || cmd == "antidrift" || cmd == "blinkers") {
+        bool bv = false;
+        if (!json_parse_bool(data, "val", bv) && !json_parse_bool(data, "on", bv)) return false;
+        out_cmd = "{\"cmd\":\"set_bool\",\"key\":\"" + cmd + "\",\"val\":" + (bv ? "true" : "false") + "}";
+        return true;
+    }
+    if (cmd == "set_bool") {
+        std::string key;
+        bool bv = false;
+        if (!json_parse_string(data, "key", key)) return false;
+        if (key != "overtake" && key != "antidrift" && key != "blinkers") return false;
+        if (!json_parse_bool(data, "val", bv) && !json_parse_bool(data, "on", bv)) return false;
+        out_cmd = "{\"cmd\":\"set_bool\",\"key\":\"" + key + "\",\"val\":" + (bv ? "true" : "false") + "}";
+        return true;
+    }
+    if (cmd == "heli_alt" || cmd == "set_heli_alt") {
+        double av = 0.0;
+        if (!json_parse_number(data, "val", av)) return false;
+        const int alt = std::clamp(static_cast<int>(std::llround(av)), 30, 350);
+        char buf[64] = {};
+        std::snprintf(buf, sizeof(buf), "{\"cmd\":\"set_heli_alt\",\"val\":%d}", alt);
+        out_cmd = buf;
+        return true;
+    }
+    return false;
+}
+
+inline bool is_single_line_json_obj(const std::string& s, std::size_t max_len) noexcept {
+    if (s.size() < 2u || s.size() > max_len || s.front() != '{' || s.back() != '}') return false;
+    return s.find('\n') == std::string::npos && s.find('\r') == std::string::npos;
+}
+
 } // namespace radar_math
 
 #ifndef FSD_RADAR_TEST_ONLY
@@ -367,8 +522,11 @@ constexpr float kDefaultHalfLenM = 2.4f;
 constexpr float kDefaultHalfWidM = 1.0f;
 constexpr int kMaxDimLookupsPerScan = 4;
 
-constexpr double kEmitIntervalSec = 0.10;   // 10 Hz radar & GPS
-constexpr double kMouseIntervalSec = 0.033; // ~30 Hz mouse state while panel open
+constexpr double kEmitIntervalSec = 0.10;    // 10 Hz radar & GPS
+constexpr double kMouseIntervalSec = 0.033;  // ~30 Hz mouse state while panel open
+constexpr double kGcsIdleIntervalSec = 0.50; // ~2 Hz Glass Car Screen heartbeat when on foot
+constexpr std::size_t kGcsMaxLinesPerTick = 16u;
+constexpr std::size_t kGcsMaxCachedJsonBytes = 8192u;
 constexpr float kMaxRadiusM = 205.0f;
 constexpr float kMaxDzNearM = 3.8f;
 constexpr float kMaxDzFarM = 5.0f;
@@ -603,6 +761,7 @@ struct State {
     const vise_host_api_v1* host = nullptr;
     vise_handle_t tick_handle{};
     vise_handle_t cmd_ev_handle{};
+    vise_handle_t hud_ev_handle{};
     std::uintptr_t base = 0;
     ScriptHandleFn script_handle_fn = nullptr;
     bool has_natives = false;
@@ -614,10 +773,17 @@ struct State {
     double emit_acc = 0.0;
     double mouse_acc = 0.0;
     double road_acc = 1.0;
+    double gcs_idle_acc = 0.0;
     double scan_clock = 0.0;
     std::uint64_t frame_stamp = 0;
     bool panel_open = false;
     bool prev_lmb = false;
+    std::unique_ptr<CarScreen> car_screen;
+    bool gcs_started = false;
+    bool gcs_logged_error = false;
+    std::string gcs_last_hud;
+    std::string gcs_last_radar;
+    std::string gcs_last_gps;
     std::unordered_map<std::uint32_t, TrackedVeh> prev;
     std::unordered_map<std::uint32_t, VehDims> ent_dims;
     std::unordered_map<std::uint64_t, VehDims> model_dims;
@@ -641,6 +807,103 @@ struct State {
 };
 
 State g_state{};
+std::atomic<bool> g_gcs_need_sync{false};
+
+void ensure_gcs_started() noexcept {
+    if (g_state.gcs_started) return;
+    g_state.gcs_started = true;
+    try {
+        auto cs = std::make_unique<CarScreen>("coil-fsd", "Coil FSD", "target", "#4c9dff");
+        cs->start([]() noexcept {
+            // Runs on CarScreen worker thread: only flip an atomic flag (no host/game calls).
+            g_gcs_need_sync.store(true, std::memory_order_release);
+        });
+        g_state.car_screen = std::move(cs);
+        log_msg(g_state.host, VISE_LOG_INFO, "fsd-radar: Glass Car Screen bridge armed (id=coil-fsd, 127.0.0.1:47818)");
+    } catch (...) {
+        g_state.car_screen.reset();
+        log_msg(g_state.host, VISE_LOG_WARN, "fsd-radar: failed to arm Glass Car Screen bridge");
+    }
+}
+
+void push_gcs_state(bool in_veh) noexcept {
+    if (!g_state.car_screen || !g_state.car_screen->connected()) return;
+    const bool have_hud = radar_math::is_single_line_json_obj(g_state.gcs_last_hud, kGcsMaxCachedJsonBytes);
+    const bool have_radar = in_veh && radar_math::is_single_line_json_obj(g_state.gcs_last_radar, kGcsMaxCachedJsonBytes);
+    const bool have_gps = in_veh && radar_math::is_single_line_json_obj(g_state.gcs_last_gps, kGcsMaxCachedJsonBytes);
+
+    std::string out;
+    out.reserve(512u + (have_hud ? g_state.gcs_last_hud.size() : 0u) +
+                (have_radar ? g_state.gcs_last_radar.size() : 0u) +
+                (have_gps ? g_state.gcs_last_gps.size() : 0u));
+    char hdr[192] = {};
+    const int n = std::snprintf(
+        hdr, sizeof(hdr),
+        "{\"op\":\"tell\",\"data\":{\"type\":\"state\",\"v\":1,\"in_veh\":%s,\"lanes\":%d,\"ego_lat\":%.2f,\"lat_ok\":%s,\"hud\":",
+        in_veh ? "true" : "false",
+        g_state.road_my_lanes,
+        static_cast<double>(clean_f(g_state.road_ego_lat)),
+        g_state.road_ego_lat_ok ? "true" : "false");
+    if (n <= 0 || static_cast<std::size_t>(n) >= sizeof(hdr)) return;
+    out.append(hdr, static_cast<std::size_t>(n));
+    out.append(have_hud ? g_state.gcs_last_hud : "null");
+    out.append(",\"radar\":");
+    out.append(have_radar ? g_state.gcs_last_radar : "null");
+    out.append(",\"gps\":");
+    out.append(have_gps ? g_state.gcs_last_gps : "null");
+    out.append("}}");
+    g_state.car_screen->send(out);
+}
+
+void poll_gcs_bridge(double dt_seconds) noexcept {
+    if (!g_state.car_screen) return;
+    if (g_state.car_screen->connected()) {
+        std::string line;
+        for (std::size_t count = 0u; count < kGcsMaxLinesPerTick && g_state.car_screen->next(line); ++count) {
+            std::string op;
+            if (radar_math::json_parse_string(line, "op", op) && op == "error") {
+                if (!g_state.gcs_logged_error) {
+                    g_state.gcs_logged_error = true;
+                    std::string err_text;
+                    radar_math::json_parse_string(line, "text", err_text);
+                    std::string msg = "fsd-radar: Glass Car Screen error: " + err_text;
+                    log_msg(g_state.host, VISE_LOG_WARN, msg.c_str());
+                }
+                continue;
+            }
+            std::string fsd_cmd;
+            bool want_sync = false;
+            if (radar_math::translate_gcs_cmd(line, fsd_cmd, want_sync)) {
+                if (g_state.host && g_state.host->emit_event) {
+                    g_state.host->emit_event(g_state.host->ctx, sv("fsd:cmd"),
+                                             vise_str_view_t{fsd_cmd.data(), fsd_cmd.size()}, VISE_EVENT_EMIT_NONE);
+                }
+                if (want_sync) {
+                    g_gcs_need_sync.store(true, std::memory_order_release);
+                }
+            }
+        }
+        if (g_gcs_need_sync.exchange(false, std::memory_order_acq_rel)) {
+            if (g_state.host && g_state.host->emit_event) {
+                static constexpr char kSyncCmd[] = "{\"cmd\":\"sync\"}";
+                g_state.host->emit_event(g_state.host->ctx, sv("fsd:cmd"),
+                                         vise_str_view_t{kSyncCmd, sizeof(kSyncCmd) - 1u}, VISE_EVENT_EMIT_NONE);
+            }
+            g_state.gcs_idle_acc = 0.0;
+            push_gcs_state(g_state.logged_in_veh);
+            return;
+        }
+        if (!g_state.logged_in_veh) {
+            g_state.gcs_idle_acc += dt_seconds;
+            if (g_state.gcs_idle_acc >= kGcsIdleIntervalSec) {
+                g_state.gcs_idle_acc = 0.0;
+                push_gcs_state(false);
+            }
+        }
+    } else {
+        g_state.gcs_idle_acc = 0.0;
+    }
+}
 
 void emit_gps_inactive(bool pending = false) noexcept {
     if (!g_state.host || !g_state.host->emit_event) return;
@@ -652,6 +915,7 @@ void emit_gps_inactive(bool pending = false) noexcept {
         "\"turn\":null,\"sharp\":null,\"ahead\":null,\"pts\":[]}",
         pending ? "true" : "false");
     if (n > 0 && static_cast<std::size_t>(n) < sizeof(buf)) {
+        g_state.gcs_last_gps.assign(buf, static_cast<std::size_t>(n));
         g_state.host->emit_event(g_state.host->ctx, sv("fsd:gps"),
                                  vise_str_view_t{buf, static_cast<std::size_t>(n)}, VISE_EVENT_EMIT_NONE);
     }
@@ -1451,6 +1715,7 @@ void update_and_emit_gps(const float my_pos[3], const float my_right[2], const f
     }
     if (!jb.append_lit("]}")) return;
 
+    g_state.gcs_last_gps.assign(jb.data(), jb.size());
     g_state.host->emit_event(g_state.host->ctx, sv("fsd:gps"),
                              vise_str_view_t{jb.data(), jb.size()}, VISE_EVENT_EMIT_NONE);
 }
@@ -1638,7 +1903,9 @@ void scan_vehicles(double dt) noexcept {
             g_state.gps.tear_hold = 0;
             if (!g_state.gps.sent_exit_clear) {
                 g_state.gps.sent_exit_clear = true;
+                g_state.gcs_last_radar.clear();
                 emit_gps_inactive(false);
+                push_gcs_state(false);
             }
         }
         return;
@@ -1962,8 +2229,18 @@ void scan_vehicles(double dt) noexcept {
     if (!jb.append_lit("]}")) return;
 
     if (g_state.host && g_state.host->emit_event) {
+        g_state.gcs_last_radar.assign(jb.data(), jb.size());
         g_state.host->emit_event(g_state.host->ctx, sv("fsd:radar"),
                                  vise_str_view_t{jb.data(), jb.size()}, VISE_EVENT_EMIT_NONE);
+    }
+    push_gcs_state(true);
+}
+
+void VISE_CALL on_hud_event(void* /*user*/, vise_str_view_t /*name*/, vise_str_view_t payload) noexcept {
+    if (!payload.data || payload.len == 0u || payload.len > kGcsMaxCachedJsonBytes) return;
+    std::string s(payload.data, payload.len);
+    if (radar_math::is_single_line_json_obj(s, kGcsMaxCachedJsonBytes)) {
+        g_state.gcs_last_hud = std::move(s);
     }
 }
 
@@ -1979,6 +2256,8 @@ void VISE_CALL on_cmd_event(void* /*user*/, vise_str_view_t /*name*/, vise_str_v
 void VISE_CALL on_tick(void* /*user*/, double dt_seconds) noexcept {
     try {
         if (!g_state.host || !std::isfinite(dt_seconds) || dt_seconds <= 0.0) return;
+        ensure_gcs_started();
+        poll_gcs_bridge(dt_seconds);
         g_state.mouse_acc += dt_seconds;
         if (g_state.mouse_acc >= kMouseIntervalSec) {
             g_state.mouse_acc = 0.0;
@@ -2015,6 +2294,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
         info->author = sv("sephirods");
 
         g_state = State{};
+        g_gcs_need_sync.store(false, std::memory_order_release);
         g_state.host = host;
 
         vise_handle_t th{};
@@ -2026,8 +2306,9 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
         g_state.tick_handle = th;
         if (host->subscribe_event) {
             host->subscribe_event(host->ctx, sv("fsd:cmd"), &on_cmd_event, nullptr, &g_state.cmd_ev_handle);
+            host->subscribe_event(host->ctx, sv("fsd:hud"), &on_hud_event, nullptr, &g_state.hud_ev_handle);
         }
-        log_msg(host, VISE_LOG_INFO, "fsd-radar: v2.0.0 loaded (hook-free chunked radar 10 Hz + direct GPS 10 Hz + 0.25s velocity tracker)");
+        log_msg(host, VISE_LOG_INFO, "fsd-radar: v2.0.0 loaded (hook-free chunked radar 10 Hz + direct GPS 10 Hz + 0.25s velocity tracker + Glass Car Screen bridge)");
         return VISE_OK;
     } catch (...) {
         g_state = State{};
@@ -2038,6 +2319,14 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
 VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host) {
     try {
         if (!g_state.host || g_state.host != host) return;
+        if (g_state.car_screen) {
+            // Stop worker thread explicitly before unload (never from DllMain).
+            g_state.car_screen->stop();
+            g_state.car_screen.reset();
+        }
+        if (host->unsubscribe_event && g_state.hud_ev_handle.id) {
+            host->unsubscribe_event(host->ctx, g_state.hud_ev_handle);
+        }
         if (host->unsubscribe_event && g_state.cmd_ev_handle.id) {
             host->unsubscribe_event(host->ctx, g_state.cmd_ev_handle);
         }
