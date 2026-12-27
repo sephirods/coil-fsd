@@ -39,7 +39,7 @@ Drive across Vice City without touching the wheel. **Coil FSD** is a standalone 
   - **Cruise** — drives 25% above the speed limit and stops at red lights.
   - **Fast** — drives 55% above the speed limit and runs red lights when clear.
   - **Race** — no speed cap, aggressive passing, runs red lights when clear.
-- **Smart overtaking:** uses the game's smooth vehicle autopilot for natural lane changes. In **Race** mode, the `Smart overtaking` toggle enables oncoming-lane passing only when the radar confirms oncoming traffic and blind spots are clear — shifting the GPS ribbon to amber with a directional arrow on the mini-display.
+- **Smart overtaking:** turns active passing and stopped-car avoidance **ON** in **Fast** and **Race** (plus radar-guarded oncoming-lane passing in **Race** only). Turn it **OFF** anytime to switch both modes back to calmer follow-behind driving.
 - **Live FSD mini-display:** shows your speed and distance automatically in **metric (`km/h`, `m`, `km`) or imperial (`mph`, `ft`, `mi`)** to match your game setting, road speed limit, upcoming turn arrow and distance, curved road lanes matched to the real street, nearby traffic scaled by real vehicle type (**cars, SUVs/pickups, trucks/buses, motorcycles, and boats/jet skis**), **on-foot pedestrians** (amber alert when stepping into your lane), brake lights, oncoming headlights, blind-spot alerts, and remaining trip distance.
 - **Instant takeover:** press gas or brake anytime and you immediately have the wheel back.
 - **Built-in settings menu (`F1`):** customize everything in-game with keyboard, controller, or mouse — in **English** or **Español**.
@@ -52,11 +52,28 @@ Drive across Vice City without touching the wheel. **Coil FSD** is a standalone 
 ## Quick Install
 
 1. Download **`CoilFSD-v2.0.1.zip`** from the [latest release](https://github.com/sephirods/coil-fsd/releases/latest).
-2. Extract the zip directly into your VISE **`bin`** folder.
-   - It places `plugins/fsd-radar.asi`, `scripts/fsd.luau`, and `scripts/lib/fsd_ui.luau`.
+2. Extract the zip **directly into your VISE `bin` folder** (do **not** extract it into a `CoilFSD-v2.0.1/` subfolder). Your files must sit here:
+
+```text
+<your GTA VI / VISE folder>/
+  plugins/
+    fsd-radar.asi
+  scripts/
+    fsd.luau
+    lib/
+      fsd_ui.luau
+```
+
+*(If your loader uses a `bin` folder, put `plugins/` and `scripts/` inside `bin/`.)*
+
 3. Launch the game, get in a vehicle, set a waypoint on the map, and press **`LB + D-Pad Right`** (or **`Numpad 1`**).
 
 > **Tip:** Press **`F1`** anytime to open the Coil FSD settings panel. While the panel is open, game controls are paused so you won't accidentally honk, shoot, or turn the car.
+
+> **Troubleshooting (if `F1` does not appear):**
+> - Double-check all **3 files** are in the exact folders above (no extra subfolder from unzipping).
+> - Make sure you are on a **VISE build with working mod/plugin support** (`0.8.1+` or compatible loader such as Tequila/Vodka) and that no older autopilot mod (like `betterdriving`) is active at the same time.
+> - Open **`vise.log`** and confirm you see `fsd-radar: ready` and `Coil FSD v2.0.1 loaded`. If you report an issue, please attach **`vise.log`**.
 
 ---
 
