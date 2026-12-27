@@ -1,46 +1,50 @@
-/* Coil FSD — Offline dashboard app for Glass Car Screen (MIT-compatible original code) */
+/* Coil FSD — Offline Glass Car Screen dashboard app (MIT-compatible original code)
+ * Visual projection, arc-length curve smoothing, lane inference, and vehicle silhouettes
+ * mirror our own Coil FSD scripts/lib/fsd_ui.luau module.
+ */
 (function () {
   "use strict";
 
   const HELI_ALTS = [40, 80, 130, 200];
-  const LANE_W = 3.45;
   const STALE_MS = 2500;
+  const EGO_PROJ_FWD = 7.0;
+  const PROJ_MAX_FWD = 64.0;
+  const NUM_BINS = 20;
 
   const I18N = {
     en: {
-      waiting: "Waiting for Coil FSD",
-      standby: "Standby",
-      connected: "Connected",
+      waiting: "Disconnected",
       onFoot: "On foot",
-      off: "Off",
-      cruise: "Cruise",
+      off: "Standby",
+      cruise: "Following GPS",
+      cruiseFree: "Cruise",
       overtake: "Overtaking",
       hold: "Holding lane",
-      light: "Waiting for light",
-      oncoming: "Oncoming traffic",
+      light: "Stopped",
+      oncoming: "Waiting oncoming",
       parking: "Parking",
       air_cruise: "Flying to waypoint",
       landing: "Landing",
-      start: "Start FSD",
-      stop: "Stop FSD",
+      start: "Start",
+      stop: "Stop",
       street: "Street",
       modeCruise: "Cruise",
       fast: "Fast",
       race: "Race",
-      overtakeLbl: "Smart overtaking",
+      overtakeLbl: "Overtake",
       antidriftLbl: "Anti-drift",
       blinkersLbl: "Blinkers",
-      limit: "LIMIT",
+      limit: "LIM",
       car: "Car",
       bike: "Bike",
       boat: "Boat",
       heli: "Helicopter",
       plane: "Plane",
-      boatNote: "Open-water routing active",
+      boatNote: "Open-water routing",
       planeNote: "Cruise flight mode",
-      heliNote: "Cruise altitude",
       alt: "Alt",
-      gap: "Gap",
+      heliAltTitle: "Heli altitude",
+      settings: "Settings",
       pedAlert: "Pedestrian",
       navContinue: "Continue",
       navArrive: "Arrive",
@@ -51,41 +55,40 @@
       navTurnRight: "Turn right",
     },
     es: {
-      waiting: "Esperando a Coil FSD",
-      standby: "En espera",
-      connected: "Conectado",
+      waiting: "Sin conexión",
       onFoot: "A pie",
-      off: "Apagado",
-      cruise: "Crucero",
+      off: "En espera",
+      cruise: "Siguiendo GPS",
+      cruiseFree: "Crucero",
       overtake: "Adelantando",
       hold: "Carril libre",
-      light: "En semáforo",
-      oncoming: "Tráfico de frente",
+      light: "Detenido",
+      oncoming: "Esperando frente",
       parking: "Aparcando",
-      air_cruise: "Volando al destino",
+      air_cruise: "Volando al marcador",
       landing: "Aterrizando",
-      start: "Iniciar FSD",
-      stop: "Detener FSD",
+      start: "Iniciar",
+      stop: "Detener",
       street: "Calle",
       modeCruise: "Crucero",
       fast: "Rápido",
       race: "Carrera",
-      overtakeLbl: "Adelant. intel.",
-      antidriftLbl: "Antideriva",
-      blinkersLbl: "Direccionales",
-      limit: "LÍMITE",
+      overtakeLbl: "Adelantar",
+      antidriftLbl: "Antiderrape",
+      blinkersLbl: "Intermitentes",
+      limit: "LIM",
       car: "Auto",
       bike: "Moto",
       boat: "Lancha",
       heli: "Helicóptero",
       plane: "Avión",
-      boatNote: "Navegación en agua activa",
-      planeNote: "Modo crucero aéreo",
-      heliNote: "Altura de crucero",
+      boatNote: "Navegación en agua",
+      planeNote: "Crucero aéreo",
       alt: "Alt",
-      gap: "Dist.",
+      heliAltTitle: "Altura heli",
+      settings: "Ajustes",
       pedAlert: "Peatón",
-      navContinue: "Sigue recto",
+      navContinue: "Recto",
       navArrive: "Llegada",
       navUturn: "Cambio sentido",
       navKeepLeft: "Mantén izq.",
@@ -95,7 +98,6 @@
     },
   };
 
-  // DOM references
   const dom = {
     app: document.getElementById("app"),
     canvas: document.getElementById("fsd-canvas"),
@@ -109,17 +111,19 @@
     limitCap: document.getElementById("limit-cap"),
     limitVal: document.getElementById("limit-val"),
     remPill: document.getElementById("rem-pill"),
-    remVal: document.getElementById("rem-val"),
     statusText: document.getElementById("status-text"),
     metaChip: document.getElementById("meta-chip"),
-    connLabel: document.getElementById("conn-label"),
     vehicleChip: document.getElementById("vehicle-chip"),
+    drawerBackdrop: document.getElementById("drawer-backdrop"),
+    settingsDrawer: document.getElementById("settings-drawer"),
+    drawerTitle: document.getElementById("drawer-title"),
+    btnDrawerClose: document.getElementById("btn-drawer-close"),
+    btnSettings: document.getElementById("btn-settings"),
     btnToggle: document.getElementById("btn-toggle"),
     toggleLabel: document.getElementById("toggle-label"),
     modeGroup: document.getElementById("mode-group"),
     modePills: Array.from(document.querySelectorAll(".mode-pill")),
     craftBar: document.getElementById("craft-bar"),
-    craftTitle: document.getElementById("craft-title"),
     craftSub: document.getElementById("craft-sub"),
     btnHeliAlt: document.getElementById("btn-heli-alt"),
     heliAltLabel: document.getElementById("heli-alt-label"),
@@ -138,6 +142,13 @@
     typeof window.matchMedia === "function" &&
     window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
+  const curveF = new Array(NUM_BINS);
+  const curveL = new Array(NUM_BINS);
+  for (let i = 0; i < NUM_BINS; i++) {
+    curveF[i] = i * 4.0;
+    curveL[i] = 0.0;
+  }
+
   const state = {
     modHere: false,
     shown: true,
@@ -148,7 +159,13 @@
     inVeh: false,
     lanes: 2,
     egoLat: 0,
+    egoLatSmooth: 0,
     latOk: false,
+    laneLeftAtMs: -99999,
+    laneRightAtMs: -99999,
+    closeOncAtMs: -99999,
+    lastLaneSide: "left",
+    scrollPhase: 0,
     hud: null,
     radar: null,
     gps: null,
@@ -166,33 +183,28 @@
     return state.lang === "es" ? I18N.es : I18N.en;
   }
 
+  function clamp(v, lo, hi) {
+    return v < lo ? lo : v > hi ? hi : v;
+  }
+
   function isLive() {
     return state.modHere && state.lastRxMs > 0 && performance.now() - state.lastRxMs < STALE_MS;
   }
 
-  function isMetric() {
-    if (!carApi || typeof carApi.speedUnit !== "function") return true;
-    const u = String(carApi.speedUnit() || "km/h").toLowerCase();
-    return u.indexOf("mi") === -1 && u.indexOf("mph") === -1;
+  // Match Coil FSD's own HUD units: metric (km/h, m, km) by default unless hud.imperial === true
+  function useMetric() {
+    return !(state.hud && state.hud.imperial === true);
   }
 
   function formatSpeed(kmh) {
     const val = Number.isFinite(kmh) ? Math.max(0, kmh) : 0;
-    if (isMetric()) return { num: Math.round(val), unit: "km/h" };
+    if (useMetric()) return { num: Math.round(val), unit: "km/h" };
     return { num: Math.round(val * 0.621371), unit: "mph" };
   }
 
   function formatDist(meters) {
     const m = Number.isFinite(meters) ? Math.max(0, meters) : 0;
-    if (carApi && typeof carApi.distance === "function") {
-      try {
-        const s = carApi.distance(m);
-        if (s) return String(s);
-      } catch (_err) {
-        // fall through to local formatting
-      }
-    }
-    if (isMetric()) {
+    if (useMetric()) {
       if (m >= 1000) return (m / 1000).toFixed(1) + " km";
       return Math.round(m) + " m";
     }
@@ -201,16 +213,12 @@
     return Math.round(ft / 10) * 10 + " ft";
   }
 
-  function clamp(v, lo, hi) {
-    return v < lo ? lo : v > hi ? hi : v;
-  }
-
   function send(payload) {
     if (!carApi || typeof carApi.tell !== "function" || !state.modHere) return;
     try {
       carApi.tell(payload);
     } catch (_err) {
-      // ignore send failures when link drops mid-frame
+      // link may close mid-click
     }
   }
 
@@ -218,21 +226,32 @@
     el.setAttribute("aria-disabled", disabled ? "true" : "false");
   }
 
+  function stateRgb(sid) {
+    if (sid === "light" || sid === "overtake" || sid === "hold") return [245, 158, 11];
+    if (sid === "oncoming") return [239, 68, 68];
+    if (sid === "parking" || sid === "landing") return [34, 197, 94];
+    if (sid === "waiting" || sid === "off") return [100, 116, 139];
+    return [96, 165, 250];
+  }
+
+  function rgba(rgb, a) {
+    return "rgba(" + rgb[0] + "," + rgb[1] + "," + rgb[2] + "," + a + ")";
+  }
+
   function buildTurnSvg(code, side) {
-    // Clean geometric turn icons (original inline SVG, zero external assets)
     if (code === 7) {
       return (
         '<svg viewBox="0 0 28 28" fill="none">' +
-        '<circle cx="14" cy="14" r="10" stroke="#22c55e" stroke-width="2.4"/>' +
-        '<path d="M9.5 14.5l3 3 6-6.5" stroke="#22c55e" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>' +
+        '<circle cx="14" cy="14" r="10" stroke="#22c55e" stroke-width="2.5"/>' +
+        '<path d="M9.5 14.5l3 3 6-6.5" stroke="#22c55e" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round"/>' +
         "</svg>"
       );
     }
     if (code === 6) {
       return (
         '<svg viewBox="0 0 28 28" fill="none">' +
-        '<path d="M19 22V10.5a5 5 0 0 0-10 0V19" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/>' +
-        '<path d="M5.5 15.5L9 19.5l3.5-4" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>' +
+        '<path d="M19 22V10.5a5 5 0 0 0-10 0V19" stroke="currentColor" stroke-width="2.7" stroke-linecap="round"/>' +
+        '<path d="M5.5 15.5L9 19.5l3.5-4" stroke="currentColor" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round"/>' +
         "</svg>"
       );
     }
@@ -242,8 +261,8 @@
         '<svg viewBox="0 0 28 28" fill="none"><g' +
         flip +
         ">" +
-        '<path d="M11 23V14.5c0-2.5 1.8-4.5 5-6.5l3-1.8" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/>' +
-        '<path d="M14.5 5.2L19.6 5.8 18.2 10.8" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>' +
+        '<path d="M11 23V14.5c0-2.5 1.8-4.5 5-6.5l3-1.8" stroke="currentColor" stroke-width="2.7" stroke-linecap="round"/>' +
+        '<path d="M14.5 5.2L19.6 5.8 18.2 10.8" stroke="currentColor" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round"/>' +
         '<path d="M11 13V6" stroke="currentColor" stroke-width="2" opacity="0.32" stroke-linecap="round"/>' +
         "</g></svg>"
       );
@@ -257,15 +276,15 @@
         ">" +
         '<path d="' +
         d +
-        '" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>' +
-        '<path d="M16.8 5.6L21.5 10l-4.7 4.4" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>' +
+        '" stroke="currentColor" stroke-width="2.9" stroke-linecap="round" stroke-linejoin="round"/>' +
+        '<path d="M16.8 5.6L21.5 10l-4.7 4.4" stroke="currentColor" stroke-width="2.9" stroke-linecap="round" stroke-linejoin="round"/>' +
         "</g></svg>"
       );
     }
     return (
       '<svg viewBox="0 0 28 28" fill="none">' +
-      '<path d="M14 23V6" stroke="currentColor" stroke-width="2.8" stroke-linecap="round"/>' +
-      '<path d="M9.2 10.6L14 5.5l4.8 5.1" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>' +
+      '<path d="M14 23V6" stroke="currentColor" stroke-width="2.9" stroke-linecap="round"/>' +
+      '<path d="M9.2 10.6L14 5.5l4.8 5.1" stroke="currentColor" stroke-width="2.9" stroke-linecap="round" stroke-linejoin="round"/>' +
       "</svg>"
     );
   }
@@ -275,11 +294,10 @@
     const hud = live ? state.hud : null;
     const radar = live ? state.radar : null;
     const gps = live ? state.gps : null;
-    const inVeh = live && (state.inVeh || (hud && hud.in_veh));
+    const inVeh = live && (state.inVeh || Boolean(hud && hud.in_veh));
     const kind = inVeh && hud && Number.isFinite(hud.kind) ? Math.floor(hud.kind) : inVeh ? 1 : 0;
     const t = tr();
 
-    // Determine status ID for badge & color theme
     let sid = "waiting";
     let statusTxt = t.waiting;
     if (live) {
@@ -288,10 +306,14 @@
         statusTxt = t.onFoot;
       } else if (hud && typeof hud.state_id === "string" && hud.state_id.length > 0) {
         sid = hud.state_id;
-        statusTxt = t[sid] || t.cruise;
+        if (sid === "cruise") {
+          statusTxt = gps && gps.active ? t.cruise : t.cruiseFree;
+        } else {
+          statusTxt = t[sid] || t.cruise;
+        }
       } else if (hud && hud.engaged) {
         sid = "cruise";
-        statusTxt = t.cruise;
+        statusTxt = gps && gps.active ? t.cruise : t.cruiseFree;
       } else {
         sid = "off";
         statusTxt = t.off;
@@ -301,9 +323,7 @@
     dom.app.className = "app state-" + sid;
     dom.app.dataset.kind = String(kind);
     dom.statusText.textContent = statusTxt;
-    dom.connLabel.textContent = live ? t.connected : t.standby;
 
-    // Vehicle type pill
     const kindMap = { 1: t.car, 2: t.bike, 3: t.boat, 4: t.heli, 5: t.plane };
     if (live && inVeh && kindMap[kind]) {
       dom.vehicleChip.textContent = kindMap[kind];
@@ -312,7 +332,7 @@
       dom.vehicleChip.classList.add("hidden");
     }
 
-    // Speed & limit sign
+    // Speed & speed-limit sign (metric km/h default, matching fsd_ui.luau)
     let spdKmh = 0;
     if (hud && Number.isFinite(hud.spd)) spdKmh = hud.spd;
     else if (radar && Number.isFinite(radar.spd)) spdKmh = radar.spd * 3.6;
@@ -332,7 +352,6 @@
       dom.limitSign.classList.add("hidden");
     }
 
-    // Remaining distance
     const remM =
       gps && gps.active && Number.isFinite(gps.rem_m) && gps.rem_m > 1
         ? gps.rem_m
@@ -340,7 +359,7 @@
           ? hud.dest_left
           : 0;
     if (inVeh && remM > 1) {
-      dom.remVal.textContent = formatDist(remM);
+      dom.remPill.textContent = formatDist(remM);
       dom.remPill.classList.remove("hidden");
     } else {
       dom.remPill.classList.add("hidden");
@@ -370,17 +389,17 @@
       dom.navCard.classList.add("hidden");
     }
 
-    // Bottom-right contextual telemetry chip
+    // Bottom-right contextual gap / alt / ped alert chip (matches fsd_ui.luau color thresholds)
     let metaText = "";
-    let metaAlert = false;
+    let metaClass = "hud-chip meta-chip tabular";
     if (live && inVeh) {
       const peds = radar && Array.isArray(radar.peds) ? radar.peds : [];
       const pedHazard = peds.some(
-        (p) => Array.isArray(p) && p.length >= 2 && p[0] > -0.5 && p[0] < 28 && Math.abs(p[1]) < 2.6
+        (p) => Array.isArray(p) && p.length >= 2 && p[0] > 0 && p[0] < 24 && Math.abs(p[1]) < 2.1
       );
       if (pedHazard && kind !== 3 && kind !== 4 && kind !== 5) {
         metaText = t.pedAlert;
-        metaAlert = true;
+        metaClass += " alert";
       } else if (kind === 4 || kind === 5) {
         const alt = hud && Number.isFinite(hud.alt_m) ? Math.round(hud.alt_m) : 0;
         const hdg = hud && Number.isFinite(hud.hdg_deg) ? Math.round((hud.hdg_deg + 360) % 360) : 0;
@@ -389,22 +408,23 @@
         const hdg = hud && Number.isFinite(hud.hdg_deg) ? Math.round((hud.hdg_deg + 360) % 360) : 0;
         metaText = String(hdg).padStart(3, "0") + "°";
       } else {
-        const ag = radar && Number.isFinite(radar.ag) && radar.ag < 200 ? radar.ag : null;
-        const gap = ag !== null ? ag : hud && Number.isFinite(hud.gap) && hud.gap < 200 ? hud.gap : null;
+        const ag = radar && Number.isFinite(radar.ag) && radar.ag < 900 ? radar.ag : null;
+        const gap = ag !== null ? ag : hud && Number.isFinite(hud.gap) && hud.gap < 900 ? hud.gap : null;
         if (gap !== null) {
-          metaText = t.gap + " " + formatDist(gap);
+          metaText = formatDist(gap);
+          if (gap < 6) metaClass += " warn";
+          else if (gap < 10) metaClass += " alert";
         }
       }
     }
     if (metaText) {
       dom.metaChip.textContent = metaText;
-      dom.metaChip.classList.toggle("alert", metaAlert);
-      dom.metaChip.classList.remove("hidden");
+      dom.metaChip.className = metaClass;
     } else {
-      dom.metaChip.classList.add("hidden");
+      dom.metaChip.className = metaClass + " hidden";
     }
 
-    // Controls labels & state
+    // Controls
     const canControl = live && inVeh;
     const engaged = Boolean(hud && hud.engaged);
     dom.toggleLabel.textContent = engaged ? t.stop : t.start;
@@ -419,18 +439,16 @@
     const activeMode = hud && Number.isFinite(hud.mode) ? Math.floor(hud.mode) : 2;
     const modeNames = [t.street, t.modeCruise, t.fast, t.race];
     dom.modePills.forEach((btn, idx) => {
-      const m = idx + 1;
       btn.textContent = modeNames[idx];
-      btn.setAttribute("aria-pressed", m === activeMode ? "true" : "false");
+      btn.setAttribute("aria-pressed", idx + 1 === activeMode ? "true" : "false");
       setDisabled(btn, !canControl);
     });
 
     if (isCraft) {
-      dom.craftTitle.textContent = kindMap[kind] || t.car;
       if (kind === 4) {
         const hAlt = hud && Number.isFinite(hud.cfg_heli_alt) ? Math.round(hud.cfg_heli_alt) : 80;
-        dom.craftSub.textContent = t.heliNote;
-        dom.heliAltLabel.textContent = t.alt;
+        dom.craftSub.textContent = t.heli + " · " + hAlt + " m";
+        dom.heliAltLabel.textContent = t.heliAltTitle;
         dom.heliAltVal.textContent = hAlt + " m";
         dom.btnHeliAlt.classList.remove("hidden");
         setDisabled(dom.btnHeliAlt, !canControl);
@@ -438,30 +456,133 @@
         dom.craftSub.textContent = kind === 3 ? t.boatNote : t.planeNote;
         dom.btnHeliAlt.classList.add("hidden");
       }
+    } else {
+      dom.btnHeliAlt.classList.add("hidden");
     }
 
-    const overtakeOn = hud ? hud.cfg_overtake !== false : true;
-    const antidriftOn = hud ? hud.cfg_antidrift !== false : true;
-    const blinkersOn = hud ? hud.cfg_blinkers !== false : true;
-
+    dom.drawerTitle.textContent = t.settings;
+    dom.btnSettings.setAttribute("aria-label", t.settings);
     dom.lblOvertake.textContent = t.overtakeLbl;
     dom.lblAntidrift.textContent = t.antidriftLbl;
     dom.lblBlinkers.textContent = t.blinkersLbl;
-
-    dom.togOvertake.setAttribute("aria-pressed", overtakeOn ? "true" : "false");
-    dom.togAntidrift.setAttribute("aria-pressed", antidriftOn ? "true" : "false");
-    dom.togBlinkers.setAttribute("aria-pressed", blinkersOn ? "true" : "false");
-
+    dom.togOvertake.setAttribute("aria-pressed", hud ? (hud.cfg_overtake !== false ? "true" : "false") : "true");
+    dom.togAntidrift.setAttribute("aria-pressed", hud ? (hud.cfg_antidrift !== false ? "true" : "false") : "true");
+    dom.togBlinkers.setAttribute("aria-pressed", hud ? (hud.cfg_blinkers !== false ? "true" : "false") : "true");
     setDisabled(dom.togOvertake, !live);
     setDisabled(dom.togAntidrift, !live);
     setDisabled(dom.togBlinkers, !live);
   }
 
-  // ---- Canvas Geometry & Projection ----
+  // ---- Battle-tested curve smoothing & arc-length resampling (ported from fsd_ui.luau) ----
+  function curveRawAtS(sM, arcS, ptsF, ptsL, n) {
+    if (n < 2) return [sM, 0.0];
+    if (sM <= 0.0) return [ptsF[0], ptsL[0]];
+    for (let i = 0; i < n - 1; i++) {
+      if (sM <= arcS[i + 1]) {
+        const span = arcS[i + 1] - arcS[i];
+        const t = span > 0.01 ? (sM - arcS[i]) / span : 0.0;
+        return [ptsF[i] + (ptsF[i + 1] - ptsF[i]) * t, ptsL[i] + (ptsL[i + 1] - ptsL[i]) * t];
+      }
+    }
+    const total = arcS[n - 1];
+    const df = ptsF[n - 1] - ptsF[n - 2];
+    const dl = ptsL[n - 1] - ptsL[n - 2];
+    const seg = Math.hypot(df, dl);
+    if (seg > 0.01) {
+      const extra = sM - total;
+      return [ptsF[n - 1] + (df / seg) * extra, ptsL[n - 1] + (dl / seg) * extra];
+    }
+    return [ptsF[n - 1], ptsL[n - 1]];
+  }
+
+  function smoothCurveBins(dt, gps, live, timeSec) {
+    const a = clamp(dt * 12.0, 0.10, 0.48);
+    const ptsF = [];
+    const ptsL = [];
+    const arcS = [];
+
+    if (live && gps && gps.active && Array.isArray(gps.pts) && gps.pts.length >= 2) {
+      const clean = [];
+      for (let i = 0; i < gps.pts.length; i++) {
+        const p = gps.pts[i];
+        if (!Array.isArray(p) || p.length < 2) continue;
+        const pf = Number(p[0]);
+        const pl = Number(p[1]);
+        if (Number.isFinite(pf) && Number.isFinite(pl)) {
+          clean.push({ fwd: clamp(pf, -20, 90), lat: clamp(pl, -80, 80) });
+        }
+      }
+      if (clean.length >= 2) {
+        if (clean[0].fwd > 0.6 && Math.abs(clean[0].lat) < 1.1) {
+          ptsF.push(0.0);
+          ptsL.push(0.0);
+          arcS.push(0.0);
+        }
+        for (let i = 0; i < clean.length; i++) {
+          const pt = clean[i];
+          if (pt.fwd >= -1.0 || ptsF.length > 0) {
+            const n = ptsF.length;
+            if (n === 0) {
+              ptsF.push(pt.fwd);
+              ptsL.push(pt.lat);
+              arcS.push(0.0);
+            } else {
+              const df = pt.fwd - ptsF[n - 1];
+              const dl = pt.lat - ptsL[n - 1];
+              const seg = Math.hypot(df, dl);
+              if (seg >= 0.25) {
+                ptsF.push(pt.fwd);
+                ptsL.push(pt.lat);
+                arcS.push(arcS[n - 1] + seg);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    const n = ptsF.length;
+    const standbyAmp = !live ? (reducedMotion ? 2.4 : 2.4 + Math.sin(timeSec * 0.3) * 1.1) : 0.0;
+    for (let i = 0; i < NUM_BINS; i++) {
+      const sM = i * 4.0;
+      let tf = sM;
+      let tl = 0.0;
+      if (n >= 2) {
+        const res = curveRawAtS(sM, arcS, ptsF, ptsL, n);
+        tf = res[0];
+        tl = res[1];
+      } else if (!live) {
+        const k = sM / 64.0;
+        tl = standbyAmp * k * k;
+      }
+      // Guard against NaN/Inf spikes on malformed incoming data
+      if (!Number.isFinite(tf)) tf = sM;
+      if (!Number.isFinite(tl)) tl = 0.0;
+      curveF[i] += (tf - curveF[i]) * a;
+      curveL[i] += (tl - curveL[i]) * a;
+    }
+  }
+
+  // Returns [cf, cl, nf, nl] where (nf, nl) is unit right-hand perpendicular normal in (fwd, lat)
+  function curveFrameAt(sM) {
+    const pos = clamp(sM / 4.0, 0.0, 18.999);
+    const i = Math.floor(pos);
+    const t = pos - i;
+    const cf = curveF[i] + (curveF[i + 1] - curveF[i]) * t;
+    const cl = curveL[i] + (curveL[i + 1] - curveL[i]) * t;
+    const i0 = Math.max(0, i - 1);
+    const i1 = Math.min(NUM_BINS - 1, i + 2);
+    const df = curveF[i1] - curveF[i0];
+    const dl = curveL[i1] - curveL[i0];
+    const mag = Math.hypot(df, dl);
+    if (mag < 0.05) return [cf, cl, 0.0, 1.0];
+    return [cf, cl, -dl / mag, df / mag];
+  }
+
   function resizeCanvas() {
     const rect = dom.canvas.parentElement.getBoundingClientRect();
     const w = Math.max(120, Math.floor(rect.width));
-    const h = Math.max(100, Math.floor(rect.height));
+    const h = Math.max(96, Math.floor(rect.height));
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     if (w !== state.cw || h !== state.ch || dpr !== state.dpr) {
       state.cw = w;
@@ -472,110 +593,32 @@
     }
   }
 
+  // Exact perspective projection ported from scripts/lib/fsd_ui.luau
   function makeProjector(w, h) {
-    // Ground-plane perspective tuned for both wide (1280x480) and tall (960x1044) screens
-    const egoY = h * 0.80;
-    const horizonY = h * 0.16;
-    const spanY = egoY - horizonY;
-    const basePxPerM = clamp(w * 0.036, 13, 28);
-    const farDist = 66;
-    const depthK = 0.044;
+    const hy = h * 0.12;
+    const by = h - Math.max(8, h * 0.05);
+    const laneUnit = clamp(w * 0.135, 26, 68);
+    // Vehicle pixel scale anchored to BOTH canvas height & width so cars never tower into HUD signs
+    const vehScale = clamp(Math.min(h / 240, w / 360), 0.68, 1.75);
 
     return {
-      egoY,
-      horizonY,
-      farDist,
-      proj(fwd, lat) {
-        const f = clamp(fwd, -12, 74);
-        const z = 1 / Math.max(0.28, 1 + f * depthK);
-        const norm = (1 - z) / (1 - 1 / (1 + farDist * depthK));
-        const sy = egoY - norm * spanY;
-        const sx = w * 0.5 + lat * basePxPerM * z;
-        return { x: sx, y: sy, s: z, px: basePxPerM * z };
+      hy,
+      by,
+      laneUnit,
+      vehScale,
+      proj(latM, fwdM) {
+        const t = clamp(fwdM / PROJ_MAX_FWD, -0.06, 1.0);
+        const p = t >= 0.0 ? 1.0 - Math.pow(1.0 - t, 1.85) : t * 1.85;
+        const y = by - p * (by - hy);
+        const s = clamp(1.0 - p * 0.78, 0.22, 1.08);
+        const x = w * 0.5 + (latM / 3.6) * laneUnit * s;
+        return { x, y, s };
       },
     };
   }
 
-  function buildRoadCenter(gps, egoLat, latOk, timeSec, live) {
-    // Returns ordered array of {fwd, lat} samples from -10m to 70m
-    const out = [];
-    if (live && gps && gps.active && Array.isArray(gps.pts) && gps.pts.length >= 2) {
-      const raw = [];
-      for (let i = 0; i < gps.pts.length; i++) {
-        const p = gps.pts[i];
-        if (!Array.isArray(p) || p.length < 2) continue;
-        const pf = Number(p[0]);
-        const pl = Number(p[1]);
-        if (Number.isFinite(pf) && Number.isFinite(pl)) {
-          raw.push({ fwd: clamp(pf, -18, 76), lat: clamp(pl, -55, 55) });
-        }
-      }
-      if (raw.length >= 2) {
-        // Anchor gently behind ego along first tangent
-        const dx0 = raw[1].fwd - raw[0].fwd;
-        const dy0 = raw[1].lat - raw[0].lat;
-        const d0 = Math.hypot(dx0, dy0) || 1;
-        out.push({ fwd: raw[0].fwd - (dx0 / d0) * 10, lat: raw[0].lat - (dy0 / d0) * 10 });
-        for (let i = 0; i < raw.length; i++) out.push(raw[i]);
-        // Extend slightly past last point for horizon continuity
-        const n = raw.length;
-        const dx1 = raw[n - 1].fwd - raw[n - 2].fwd;
-        const dy1 = raw[n - 1].lat - raw[n - 2].lat;
-        const d1 = Math.hypot(dx1, dy1) || 1;
-        if (raw[n - 1].fwd < 66) {
-          const ext = 68 - raw[n - 1].fwd;
-          out.push({
-            fwd: raw[n - 1].fwd + (dx1 / d1) * ext,
-            lat: clamp(raw[n - 1].lat + (dy1 / d1) * ext, -60, 60),
-          });
-        }
-        return smoothCurve(out);
-      }
-    }
-
-    // Fallback road: subtle highway curve in standby, gently centered with ego_lat when live
-    const shift = live && latOk ? clamp(-egoLat, -4.5, 4.5) : 0;
-    const curveAmp = live ? 0 : reducedMotion ? 2.2 : 2.2 + Math.sin(timeSec * 0.28) * 1.1;
-    for (let f = -10; f <= 70; f += 5) {
-      const k = Math.max(0, f) / 60;
-      const lat = shift + curveAmp * k * k;
-      out.push({ fwd: f, lat });
-    }
-    return out;
-  }
-
-  function smoothCurve(pts) {
-    if (pts.length < 3) return pts;
-    const res = [pts[0]];
-    for (let i = 1; i < pts.length - 1; i++) {
-      const a = pts[i - 1];
-      const b = pts[i];
-      const c = pts[i + 1];
-      res.push({ fwd: a.fwd * 0.25 + b.fwd * 0.75, lat: a.lat * 0.25 + b.lat * 0.75 });
-      res.push({ fwd: b.fwd * 0.75 + c.fwd * 0.25, lat: b.lat * 0.75 + c.lat * 0.25 });
-    }
-    res.push(pts[pts.length - 1]);
-    return res;
-  }
-
-  function sampleRoadLat(center, fwd) {
-    if (!center.length) return 0;
-    if (fwd <= center[0].fwd) return center[0].lat;
-    for (let i = 0; i < center.length - 1; i++) {
-      const a = center[i];
-      const b = center[i + 1];
-      if ((fwd >= a.fwd && fwd <= b.fwd) || (fwd >= b.fwd && fwd <= a.fwd)) {
-        const span = b.fwd - a.fwd;
-        if (Math.abs(span) < 0.01) return a.lat;
-        const t = (fwd - a.fwd) / span;
-        return a.lat + (b.lat - a.lat) * t;
-      }
-    }
-    return center[center.length - 1].lat;
-  }
-
   function drawRoundedRect(c, x, y, w, h, r) {
-    const rad = Math.min(r, w * 0.5, h * 0.5);
+    const rad = Math.max(0, Math.min(r, w * 0.5, h * 0.5));
     c.beginPath();
     c.moveTo(x + rad, y);
     c.lineTo(x + w - rad, y);
@@ -589,510 +632,311 @@
     c.closePath();
   }
 
-  function drawRoadSurface(c, w, h, P, center, lanes, live, speedMps, timeSec, sid) {
-    const halfRight = lanes * LANE_W * 0.5 + 1.4;
-    const halfLeft = lanes * LANE_W * 0.5 + 1.4;
-
-    // Background sky-to-ground gradient
-    const bg = c.createLinearGradient(0, 0, 0, h);
-    bg.addColorStop(0, "#080c12");
-    bg.addColorStop(0.24, "#0d131c");
-    bg.addColorStop(1, "#0b1017");
-    c.fillStyle = bg;
-    c.fillRect(0, 0, w, h);
-
-    // Subtle horizon glow line
-    const horGlow = c.createRadialGradient(w * 0.5, P.horizonY, 0, w * 0.5, P.horizonY, w * 0.55);
-    const glowColor =
-      sid === "overtake" || sid === "light"
-        ? "rgba(245, 158, 11, 0.10)"
-        : sid === "parking"
-          ? "rgba(34, 197, 94, 0.11)"
-          : sid === "oncoming"
-            ? "rgba(239, 68, 68, 0.11)"
-            : live
-              ? "rgba(59, 130, 246, 0.12)"
-              : "rgba(148, 163, 184, 0.08)";
-    horGlow.addColorStop(0, glowColor);
-    horGlow.addColorStop(1, "rgba(0,0,0,0)");
-    c.fillStyle = horGlow;
-    c.fillRect(0, 0, w, h);
-
-    // Build asphalt polygon
-    const leftEdge = [];
-    const rightEdge = [];
-    for (let i = 0; i < center.length; i++) {
-      const pt = center[i];
-      leftEdge.push(P.proj(pt.fwd, pt.lat - halfLeft));
-      rightEdge.push(P.proj(pt.fwd, pt.lat + halfRight));
-    }
-
-    const roadGrad = c.createLinearGradient(0, P.horizonY, 0, h);
-    roadGrad.addColorStop(0, "rgba(23, 30, 42, 0.18)");
-    roadGrad.addColorStop(0.35, "rgba(27, 35, 48, 0.88)");
-    roadGrad.addColorStop(1, "#18202c");
-
+  function drawSegment(c, x0, y0, x1, y1, color, width) {
+    c.strokeStyle = color;
+    c.lineWidth = width;
+    c.lineCap = "round";
     c.beginPath();
-    c.moveTo(leftEdge[0].x, leftEdge[0].y);
-    for (let i = 1; i < leftEdge.length; i++) c.lineTo(leftEdge[i].x, leftEdge[i].y);
-    for (let i = rightEdge.length - 1; i >= 0; i--) c.lineTo(rightEdge[i].x, rightEdge[i].y);
-    c.closePath();
-    c.fillStyle = roadGrad;
-    c.fill();
-
-    // Solid outer shoulders
-    const strokeEdge = (pts, color, width) => {
-      c.beginPath();
-      c.moveTo(pts[0].x, pts[0].y);
-      for (let i = 1; i < pts.length; i++) c.lineTo(pts[i].x, pts[i].y);
-      c.strokeStyle = color;
-      c.lineWidth = width;
-      c.stroke();
-    };
-    strokeEdge(leftEdge, "rgba(245, 158, 11, 0.36)", 1.6);
-    strokeEdge(rightEdge, "rgba(255, 255, 255, 0.24)", 1.5);
-
-    // Inner dashed lane dividers aligned to real lane count
-    const scrollPhase = reducedMotion ? 0 : (timeSec * Math.max(speedMps, live ? 0 : 8)) % 9;
-    const laneStep = (halfLeft + halfRight - 1.2) / Math.max(1, lanes);
-    for (let l = 1; l < lanes; l++) {
-      const offset = -halfLeft + 0.6 + laneStep * l;
-      c.save();
-      c.strokeStyle = "rgba(226, 232, 240, 0.28)";
-      c.lineWidth = 1.4;
-      c.setLineDash([12, 14]);
-      c.lineDashOffset = scrollPhase * 3.1;
-      c.beginPath();
-      for (let i = 0; i < center.length; i++) {
-        const p = P.proj(center[i].fwd, center[i].lat + offset);
-        if (i === 0) c.moveTo(p.x, p.y);
-        else c.lineTo(p.x, p.y);
-      }
-      c.stroke();
-      c.restore();
-    }
-
-    // Center double-yellow divider hint on left shoulder when >= 2 lanes
-    if (lanes >= 2) {
-      for (const dOff of [-0.14, 0.14]) {
-        c.beginPath();
-        for (let i = 0; i < center.length; i++) {
-          const p = P.proj(center[i].fwd, center[i].lat - halfLeft + 0.55 + dOff);
-          if (i === 0) c.moveTo(p.x, p.y);
-          else c.lineTo(p.x, p.y);
-        }
-        c.strokeStyle = "rgba(245, 158, 11, 0.22)";
-        c.lineWidth = 1.1;
-        c.stroke();
-      }
-    }
-
-    // Active FSD driving ribbon along GPS path
-    if (live && sid !== "off") {
-      const ribbonColor =
-        sid === "overtake" || sid === "light"
-          ? "rgba(245, 158, 11, 0.34)"
-          : sid === "parking"
-            ? "rgba(34, 197, 94, 0.38)"
-            : sid === "oncoming"
-              ? "rgba(239, 68, 68, 0.32)"
-              : "rgba(59, 130, 246, 0.38)";
-      const maxF = sid === "light" ? 15 : sid === "parking" ? 26 : 58;
-      const ribL = [];
-      const ribR = [];
-      for (let f = 1.5; f <= maxF; f += 3.5) {
-        const rl = sampleRoadLat(center, f);
-        ribL.push(P.proj(f, rl - 0.92));
-        ribR.push(P.proj(f, rl + 0.92));
-      }
-      if (ribL.length >= 2) {
-        const rg = c.createLinearGradient(0, P.horizonY, 0, P.egoY);
-        rg.addColorStop(0, "rgba(0,0,0,0)");
-        rg.addColorStop(1, ribbonColor);
-        c.beginPath();
-        c.moveTo(ribL[0].x, ribL[0].y);
-        for (let i = 1; i < ribL.length; i++) c.lineTo(ribL[i].x, ribL[i].y);
-        for (let i = ribR.length - 1; i >= 0; i--) c.lineTo(ribR[i].x, ribR[i].y);
-        c.closePath();
-        c.fillStyle = rg;
-        c.fill();
-      }
-    }
-
-    // Traffic light stop bar ahead
-    if (live && sid === "light") {
-      const stopF = 15;
-      const sl = sampleRoadLat(center, stopF);
-      const a = P.proj(stopF, sl - halfLeft + 0.6);
-      const b = P.proj(stopF, sl + halfRight - 0.6);
-      c.strokeStyle = "rgba(245, 158, 11, 0.85)";
-      c.lineWidth = 3.5;
-      c.beginPath();
-      c.moveTo(a.x, a.y);
-      c.lineTo(b.x, b.y);
-      c.stroke();
-    }
-
-    // Parking target spot box
-    if (live && sid === "parking") {
-      const pf = 22;
-      const pl = sampleRoadLat(center, pf) + 1.5;
-      const c1 = P.proj(pf - 3.2, pl - 1.35);
-      const c2 = P.proj(pf + 3.2, pl + 1.35);
-      c.save();
-      c.strokeStyle = "rgba(34, 197, 94, 0.9)";
-      c.fillStyle = "rgba(34, 197, 94, 0.16)";
-      c.lineWidth = 2;
-      drawRoundedRect(c, c1.x, c2.y, Math.max(10, c2.x - c1.x), Math.max(10, c1.y - c2.y), 6);
-      c.fill();
-      c.stroke();
-      c.restore();
-    }
-
-    // Overtake directional arc ahead of ego car
-    if (live && sid === "overtake" && state.hud) {
-      const dir = Number(state.hud.overtake_dir) >= 0 ? -1 : 1;
-      const p0 = P.proj(4, 0);
-      const p1 = P.proj(13, dir * 1.9);
-      const p2 = P.proj(24, dir * 3.1);
-      c.save();
-      c.strokeStyle = "#f59e0b";
-      c.lineWidth = 3.2;
-      c.setLineDash([8, 6]);
-      c.lineDashOffset = reducedMotion ? 0 : -(timeSec * 18) % 14;
-      c.beginPath();
-      c.moveTo(p0.x, p0.y);
-      c.quadraticCurveTo(p1.x, p1.y, p2.x, p2.y);
-      c.stroke();
-      c.setLineDash([]);
-      c.fillStyle = "#f59e0b";
-      c.beginPath();
-      c.arc(p2.x, p2.y, 4.5, 0, Math.PI * 2);
-      c.fill();
-      c.restore();
-    }
+    c.moveTo(x0, y0);
+    c.lineTo(x1, y1);
+    c.stroke();
   }
 
+  function drawCircle(c, cx, cy, r, fill) {
+    c.fillStyle = fill;
+    c.beginPath();
+    c.arc(cx, cy, Math.max(1, r), 0, Math.PI * 2);
+    c.fill();
+  }
+
+  function drawBackground(c, w, h, isBoat, sid) {
+    c.fillStyle = isBoat ? "#060e18" : "#090b10";
+    c.fillRect(0, 0, w, h);
+
+    // Multi-band horizon atmosphere mist matching fsd_ui.luau
+    let mr = 61, mg = 107, mb = 224;
+    if (isBoat) {
+      mr = 36; mg = 143; mb = 199;
+    } else if (sid === "oncoming") {
+      mr = 240; mg = 69; mb = 69;
+    }
+    const band = Math.max(18, h * 0.24);
+    const mist = c.createLinearGradient(0, 0, 0, band * 1.4);
+    mist.addColorStop(0, "rgba(" + mr + "," + mg + "," + mb + ",0.16)");
+    mist.addColorStop(0.5, "rgba(" + mr + "," + mg + "," + mb + ",0.06)");
+    mist.addColorStop(1, "rgba(" + mr + "," + mg + "," + mb + ",0)");
+    c.fillStyle = mist;
+    c.fillRect(0, 0, w, band * 1.4);
+  }
+
+  // Exact vehicle silhouette scaling & classes ported from fsd_ui.luau
   function drawVehicle(c, P, opts) {
-    const { fwd, lat, hw, hl, dir, isLead, blk, isEgo, egoKind, braking, timeSec } = opts;
-    const pr = P.proj(fwd, lat);
-    const wid = Math.max(isEgo ? 22 : 9, hw * 2 * pr.px * 1.06);
-    const len = Math.max(isEgo ? 42 : 16, hl * 2 * pr.px * 0.96);
+    const { lat, projFwd, hw, hl, br, er, isEgo, blk, oncoming, isLead, isBoat, braking, blinkOn } = opts;
+    const widM = hw * 2.0;
+    const lenM = (hl || 2.4) * 2.0;
+    const isMoto = !isBoat && widM < 1.15;
+    const isTruck = !isBoat && !isMoto && lenM >= 6.8;
+    const isSuv = !isBoat && !isMoto && !isTruck && (lenM >= 5.3 || widM >= 2.2);
+
+    const pr = P.proj(lat, projFwd);
+    const s = pr.s * P.vehScale;
     const cx = pr.x;
     const cy = pr.y;
 
-    const isBike = (isEgo && egoKind === 2) || (!isEgo && hw < 0.65);
-    const isTruck = !isEgo && hl > 3.1;
-    const isSuv = !isEgo && !isTruck && hl > 2.55;
-    const isOncoming = !isEgo && dir === -1;
+    let cw;
+    if (isMoto) cw = clamp(widM * 11.0, 8.0, 12.0) * s;
+    else if (isTruck) cw = clamp(hw * 12.2, 24.0, 38.0) * s;
+    else if (isSuv) cw = clamp(hw * 11.8, 21.0, 35.0) * s;
+    else if (isBoat) cw = clamp(hw * 11.2, 16.0, 30.0) * s;
+    else cw = clamp(hw * 11.5, 18.0, 32.0) * s;
+
+    const baseH = isMoto ? 12.0 : isTruck ? 24.0 : isSuv ? 18.5 : isBoat ? 20.0 : 15.0;
+    const ch = (isEgo ? baseH + 1.0 : baseH) * s;
+    const x0 = cx - cw * 0.5;
+    const y0 = cy - ch;
+    const rd = Math.max(2.0, (isMoto ? 5.0 : isTruck ? 3.0 : 4.0) * s);
+    const th = Math.max(1.5, 2.2 * s);
 
     c.save();
 
-    // Soft ground shadow
-    c.fillStyle = "rgba(0, 0, 0, 0.42)";
-    drawRoundedRect(c, cx - wid * 0.56, cy - len * 0.42, wid * 1.12, len * 0.96, wid * 0.3);
-    c.fill();
-
-    // Oncoming headlight beams facing ego
-    if (isOncoming) {
-      const coneLen = Math.max(18, 12 * pr.px);
-      const grad = c.createLinearGradient(cx, cy + len * 0.4, cx, cy + len * 0.4 + coneLen);
-      grad.addColorStop(0, "rgba(255, 240, 210, 0.42)");
-      grad.addColorStop(1, "rgba(255, 240, 210, 0)");
-      c.fillStyle = grad;
+    if (isBoat) {
+      // Sleek tapered hull + wake lines
+      drawSegment(c, cx - cw * 0.35, cy + 1.5 * s, cx - cw * 0.72, cy + 9 * s, "rgba(96,165,250,0.40)", Math.max(1.2, 1.8 * s));
+      drawSegment(c, cx + cw * 0.35, cy + 1.5 * s, cx + cw * 0.72, cy + 9 * s, "rgba(96,165,250,0.40)", Math.max(1.2, 1.8 * s));
+      const shoulderY = y0 + ch * 0.42;
+      const bowY = y0 - ch * 0.14;
+      c.fillStyle = "rgba(0,0,0,0.36)";
+      drawRoundedRect(c, x0 - cw * 0.06, cy - 2.5 * s, cw * 1.12, Math.max(2.5, 4.5 * s), rd);
+      c.fill();
+      c.fillStyle = br;
       c.beginPath();
-      c.moveTo(cx - wid * 0.38, cy + len * 0.4);
-      c.lineTo(cx + wid * 0.38, cy + len * 0.4);
-      c.lineTo(cx + wid * 1.05, cy + len * 0.4 + coneLen);
-      c.lineTo(cx - wid * 1.05, cy + len * 0.4 + coneLen);
+      c.moveTo(cx, bowY);
+      c.quadraticCurveTo(x0 + cw, shoulderY * 0.8 + bowY * 0.2, x0 + cw, shoulderY);
+      c.lineTo(x0 + cw, cy);
+      c.lineTo(x0, cy);
+      c.lineTo(x0, shoulderY);
+      c.quadraticCurveTo(x0, shoulderY * 0.8 + bowY * 0.2, cx, bowY);
       c.closePath();
+      c.fill();
+      c.strokeStyle = er;
+      c.lineWidth = Math.max(1.2, 1.5 * s);
+      c.stroke();
+      c.fillStyle = "rgba(15,20,30,0.85)";
+      drawRoundedRect(c, x0 + cw * 0.22, shoulderY + ch * 0.08, cw * 0.56, ch * 0.24, Math.max(1, 2 * s));
+      c.fill();
+      c.fillStyle = "rgba(240,69,69,0.92)";
+      c.fillRect(cx - cw * 0.16, cy - th - s, cw * 0.32, th);
+      c.restore();
+      return;
+    }
+
+    // Brake-light bloom behind ego
+    if (isEgo && braking) {
+      c.fillStyle = "rgba(242,46,46,0.36)";
+      drawRoundedRect(c, x0 - cw * 0.22, cy - 3 * s, cw * 1.44, Math.max(5, 9 * s), rd + 2);
       c.fill();
     }
 
-    // Lead highlight arc in front of vehicle rear bumper
-    if (isLead && !isEgo) {
-      c.strokeStyle = braking ? "#ef4444" : "#60a5fa";
-      c.lineWidth = 2.4;
-      c.beginPath();
-      c.moveTo(cx - wid * 0.62, cy + len * 0.56);
-      c.lineTo(cx + wid * 0.62, cy + len * 0.56);
-      c.stroke();
-    }
-
-    // Vehicle body
-    let bodyFill = "#4b5563";
-    let roofFill = "#334155";
-    let stroke = "rgba(255,255,255,0.2)";
-    if (isEgo) {
-      bodyFill = "#e2e8f0";
-      roofFill = "#94a3b8";
-      stroke = "#ffffff";
-    } else if (isOncoming) {
-      bodyFill = "#472c30";
-      roofFill = "#2b1c1f";
-      stroke = "rgba(239, 68, 68, 0.85)";
-    } else if (isLead) {
-      bodyFill = "#64748b";
-      roofFill = "#334155";
-      stroke = "rgba(96, 165, 250, 0.9)";
-    } else if (isTruck) {
-      bodyFill = "#526071";
-      roofFill = "#3e4b5b";
-    } else if (isSuv) {
-      bodyFill = "#525e6d";
-      roofFill = "#374151";
-    }
-
-    const r = isBike ? wid * 0.48 : isTruck ? 4 : wid * 0.24;
-    const drawW = isBike ? Math.max(7, wid * 0.72) : wid;
-    drawRoundedRect(c, cx - drawW * 0.5, cy - len * 0.5, drawW, len, r);
-    c.fillStyle = bodyFill;
+    // Ground shadow
+    c.fillStyle = "rgba(0,0,0,0.46)";
+    drawRoundedRect(c, x0 - cw * 0.08, cy - 3 * s, cw * 1.16, Math.max(2.5, 5 * s), rd);
     c.fill();
-    c.strokeStyle = stroke;
-    c.lineWidth = isEgo ? 1.6 : 1.1;
+
+    // Subtle side mirrors on ego and non-moto cars
+    if (!isMoto) {
+      const mw = Math.max(1.8, cw * 0.11);
+      const mh = Math.max(1.8, ch * 0.14);
+      c.fillStyle = br;
+      c.fillRect(x0 - mw * 0.8, y0 + ch * 0.38, mw, mh);
+      c.fillRect(x0 + cw - mw * 0.2, y0 + ch * 0.38, mw, mh);
+    }
+
+    // Body + outline
+    c.fillStyle = br;
+    drawRoundedRect(c, x0, y0, cw, ch, rd);
+    c.fill();
+    c.strokeStyle = er;
+    c.lineWidth = Math.max(1.0, 1.25 * s);
     c.stroke();
 
-    if (isBike) {
-      // Rider helmet
-      c.fillStyle = isEgo ? "#1e293b" : "#94a3b8";
-      c.beginPath();
-      c.arc(cx, cy, Math.max(3, drawW * 0.34), 0, Math.PI * 2);
-      c.fill();
-    } else if (isTruck) {
-      // Trailer/box roof line
-      drawRoundedRect(c, cx - drawW * 0.42, cy - len * 0.34, drawW * 0.84, len * 0.76, 3);
-      c.fillStyle = roofFill;
-      c.fill();
+    if (isMoto) {
+      drawCircle(c, cx, y0 + ch * 0.38, Math.max(1.8, cw * 0.34), "rgba(20,25,36,0.92)");
+      drawCircle(
+        c,
+        cx,
+        cy - th - 0.9 * s,
+        Math.max(1.5, 2.2 * s),
+        oncoming ? "rgba(250,245,219,0.98)" : "rgba(240,69,69,0.96)"
+      );
     } else {
-      // Cabin / glass canopy
-      drawRoundedRect(c, cx - drawW * 0.36, cy - len * 0.22, drawW * 0.72, len * 0.46, r * 0.65);
-      c.fillStyle = isEgo ? "#1e293b" : "#1f2937";
-      c.fill();
-      c.fillStyle = roofFill;
-      drawRoundedRect(c, cx - drawW * 0.3, cy - len * 0.1, drawW * 0.6, len * 0.22, r * 0.5);
-      c.fill();
-    }
-
-    // Rear brake lightbar (ego & same-direction vehicles)
-    if (!isOncoming) {
-      const barAlpha = braking ? 0.96 : isEgo ? 0.45 : 0.22;
-      c.fillStyle = "rgba(239, 68, 68, " + barAlpha + ")";
-      c.fillRect(cx - drawW * 0.4, cy + len * 0.43, drawW * 0.8, Math.max(2, len * 0.07));
-      if (braking && isEgo) {
-        c.fillStyle = "rgba(239, 68, 68, 0.22)";
-        drawRoundedRect(c, cx - drawW * 0.56, cy + len * 0.42, drawW * 1.12, len * 0.2, 4);
+      if (isTruck) {
+        c.fillStyle = "rgba(25,30,40,0.44)";
+        drawRoundedRect(c, x0 + cw * 0.10, y0 + ch * 0.08, cw * 0.80, ch * 0.56, Math.max(1, 1.6 * s));
+        c.fill();
+        drawSegment(c, x0 + cw * 0.10, y0 + ch * 0.64, x0 + cw * 0.90, y0 + ch * 0.64, "rgba(255,255,255,0.28)", Math.max(0.8, s));
+        c.fillStyle = "rgba(15,20,30,0.78)";
+        drawRoundedRect(c, x0 + cw * 0.14, y0 + ch * 0.68, cw * 0.72, ch * 0.16, Math.max(1, 1.5 * s));
+        c.fill();
+      } else if (isSuv) {
+        c.fillStyle = "rgba(36,43,56,0.55)";
+        drawRoundedRect(c, x0 + cw * 0.14, y0 + ch * 0.12, cw * 0.72, ch * 0.26, Math.max(1, 1.8 * s));
+        c.fill();
+        c.fillStyle = "rgba(15,20,30,0.84)";
+        drawRoundedRect(c, x0 + cw * 0.15, y0 + ch * 0.42, cw * 0.70, ch * 0.30, Math.max(1, 2 * s));
+        c.fill();
+      } else {
+        c.fillStyle = "rgba(15,20,30,0.82)";
+        drawRoundedRect(c, x0 + cw * 0.16, y0 + ch * 0.18, cw * 0.68, ch * 0.40, Math.max(1, 2 * s));
         c.fill();
       }
-    } else {
-      // Twin oncoming headlights
-      c.fillStyle = "#fef3c7";
-      const hwDot = Math.max(2, drawW * 0.14);
-      c.fillRect(cx - drawW * 0.36, cy + len * 0.42, hwDot, 3);
-      c.fillRect(cx + drawW * 0.36 - hwDot, cy + len * 0.42, hwDot, 3);
+
+      if (oncoming) {
+        // Warm-white oncoming headlights + subtle glow cone facing ego
+        const coneH = Math.max(4, 7 * s);
+        const cg = c.createLinearGradient(0, cy - s, 0, cy + coneH);
+        cg.addColorStop(0, "rgba(252,244,214,0.28)");
+        cg.addColorStop(1, "rgba(252,244,214,0)");
+        c.fillStyle = cg;
+        c.fillRect(x0 - cw * 0.08, cy - s, cw * 1.16, coneH);
+        c.fillStyle = "rgba(252,244,214,0.98)";
+        c.fillRect(x0 + cw * 0.10, cy - th - s, cw * 0.22, th);
+        c.fillRect(x0 + cw * 0.68, cy - th - s, cw * 0.22, th);
+      } else if (braking) {
+        // Full-width bright red brake lightbar
+        c.fillStyle = "#ff2929";
+        c.fillRect(x0 + cw * 0.06, cy - th - s, cw * 0.88, th * 1.15);
+      } else {
+        c.fillStyle = "rgba(240,69,69,0.95)";
+        c.fillRect(x0 + cw * 0.10, cy - th - s, cw * 0.22, th);
+        c.fillRect(x0 + cw * 0.68, cy - th - s, cw * 0.22, th);
+        if (isTruck) {
+          c.fillStyle = "rgba(245,69,69,0.88)";
+          c.fillRect(x0 + cw * 0.08, y0 + 1.5 * s, cw * 0.12, Math.max(1.2, 1.8 * s));
+          c.fillRect(x0 + cw * 0.80, y0 + 1.5 * s, cw * 0.12, Math.max(1.2, 1.8 * s));
+        }
+      }
     }
 
-    // Active turn signal blinkers (blk: 1 = left, -1 = right)
-    const blinkOn = Math.floor(timeSec * 3.2) % 2 === 0;
+    // Lead-car chevron marker above roof (matches fsd_ui.luau)
+    if (isLead) {
+      const byTop = y0 - 4.5 * s;
+      drawSegment(c, cx - 5 * s, byTop - 2 * s, cx, byTop + 1.5 * s, er, Math.max(1.2, 1.4 * s));
+      drawSegment(c, cx, byTop + 1.5 * s, cx + 5 * s, byTop - 2 * s, er, Math.max(1.2, 1.4 * s));
+    }
+
+    // Active blinker amber dot
     if (blk !== 0 && blinkOn) {
-      c.fillStyle = "#f59e0b";
-      const bx = blk === 1 ? cx - drawW * 0.48 : cx + drawW * 0.32;
-      c.fillRect(bx, cy + len * 0.35, Math.max(3, drawW * 0.16), Math.max(3, len * 0.12));
-      if (isEgo) {
-        c.fillRect(bx, cy - len * 0.44, Math.max(3, drawW * 0.16), Math.max(3, len * 0.1));
-      }
+      const bx = oncoming ? (blk > 0 ? x0 + cw - 2 : x0 + 2) : (blk > 0 ? x0 + 2 : x0 + cw - 2);
+      drawCircle(c, bx, y0 + 3 * s, Math.max(2.0, 2.7 * s), "#f59e0b");
     }
 
     c.restore();
   }
 
-  function drawPedestrian(c, P, fwd, lat, timeSec) {
-    const pr = P.proj(fwd, lat);
-    const hazard = fwd > -0.5 && fwd < 28 && Math.abs(lat) < 2.6;
-    const r = Math.max(3.2, 0.36 * pr.px);
+  function drawPedestrian(c, P, latM, projFwd, inLane) {
+    const pr = P.proj(latM, projFwd);
+    const s = pr.s * P.vehScale;
+    const cx = pr.x;
+    const cy = pr.y;
+    const rHead = Math.max(1.5, 2.2 * s);
+    const tw = Math.max(2.8, 4.8 * s);
+    const th = Math.max(4.4, 7.6 * s);
+    const col = inLane ? "rgba(250,173,41,0.95)" : "rgba(204,217,235,0.92)";
 
     c.save();
-    if (hazard) {
-      const pulse = reducedMotion ? 1 : 0.72 + Math.sin(timeSec * 8) * 0.28;
-      c.strokeStyle = "rgba(245, 158, 11, " + pulse.toFixed(2) + ")";
-      c.fillStyle = "rgba(245, 158, 11, 0.22)";
-      c.lineWidth = 1.8;
+    c.fillStyle = "rgba(0,0,0,0.42)";
+    drawRoundedRect(c, cx - tw * 0.72, cy - 1.5 * s, tw * 1.44, Math.max(1.8, 3 * s), 2);
+    c.fill();
+    c.fillStyle = col;
+    drawRoundedRect(c, cx - tw * 0.5, cy - th, tw, th, Math.max(1.2, 2.2 * s));
+    c.fill();
+    drawCircle(c, cx, cy - th - rHead * 0.95, rHead, col);
+    if (inLane) {
+      c.strokeStyle = "rgba(250,173,41,0.62)";
+      c.lineWidth = Math.max(1.0, 1.3 * s);
       c.beginPath();
-      c.arc(pr.x, pr.y, r * 2.5, 0, Math.PI * 2);
-      c.fill();
+      c.arc(cx, cy - th * 0.55, Math.max(4.2, 6.4 * s), 0, Math.PI * 2);
       c.stroke();
     }
-    // Shoulders
-    c.fillStyle = hazard ? "#fbbf24" : "#94a3b8";
-    c.beginPath();
-    c.ellipse(pr.x, pr.y, r * 1.15, r * 0.65, 0, 0, Math.PI * 2);
-    c.fill();
-    // Head
-    c.fillStyle = hazard ? "#fef3c7" : "#e2e8f0";
-    c.beginPath();
-    c.arc(pr.x, pr.y - r * 0.7, r * 0.58, 0, Math.PI * 2);
-    c.fill();
     c.restore();
   }
 
-  function drawWaterScene(c, w, h, P, radar, hud, timeSec) {
-    const bg = c.createLinearGradient(0, 0, 0, h);
-    bg.addColorStop(0, "#06131f");
-    bg.addColorStop(1, "#0b2234");
-    c.fillStyle = bg;
-    c.fillRect(0, 0, w, h);
-
-    // Subtle sonar range arcs
-    c.strokeStyle = "rgba(56, 189, 248, 0.14)";
-    c.lineWidth = 1;
-    for (const d of [18, 36, 54]) {
-      const p = P.proj(d, 0);
-      c.beginPath();
-      c.arc(w * 0.5, P.egoY, Math.max(20, P.egoY - p.y), Math.PI * 1.12, Math.PI * 1.88);
-      c.stroke();
-    }
-
-    // Wake ribbon when moving
-    if (hud && hud.engaged) {
-      const pr0 = P.proj(1.5, 0);
-      const pr1 = P.proj(48, 0);
-      const wg = c.createLinearGradient(0, pr1.y, 0, pr0.y);
-      wg.addColorStop(0, "rgba(56, 189, 248, 0)");
-      wg.addColorStop(1, "rgba(56, 189, 248, 0.34)");
-      c.fillStyle = wg;
-      c.beginPath();
-      c.moveTo(pr0.x - 14, pr0.y);
-      c.lineTo(pr0.x + 14, pr0.y);
-      c.lineTo(pr1.x + 6, pr1.y);
-      c.lineTo(pr1.x - 6, pr1.y);
-      c.closePath();
-      c.fill();
-    }
-
-    // Nearby vessels
-    if (radar && Array.isArray(radar.cars)) {
-      radar.cars.forEach((v) => {
-        if (!Array.isArray(v) || v.length < 4) return;
-        const pr = P.proj(Number(v[0]) || 0, Number(v[1]) || 0);
-        c.fillStyle = v[3] === -1 ? "rgba(239,68,68,0.8)" : "rgba(148,163,184,0.75)";
-        c.beginPath();
-        c.arc(pr.x, pr.y, Math.max(4, (Number(v[2]) || 1.2) * pr.px * 0.8), 0, Math.PI * 2);
-        c.fill();
-      });
-    }
-
-    // Ego boat hull
-    const pr = P.proj(0, 0);
-    const wave = reducedMotion ? 0 : Math.sin(timeSec * 3) * 1.4;
-    c.save();
-    c.translate(pr.x, pr.y + wave);
-    c.fillStyle = "#e2e8f0";
-    c.beginPath();
-    c.moveTo(0, -28);
-    c.quadraticCurveTo(15, -8, 12, 22);
-    c.lineTo(-12, 22);
-    c.quadraticCurveTo(-15, -8, 0, -28);
-    c.closePath();
-    c.fill();
-    c.fillStyle = "#0ea5e9";
-    c.fillRect(-6, -4, 12, 12);
-    c.restore();
-  }
-
-  function drawAirScene(c, w, h, kind, hud, timeSec) {
-    const bg = c.createLinearGradient(0, 0, 0, h);
-    bg.addColorStop(0, "#08101c");
-    bg.addColorStop(1, "#0e1928");
-    c.fillStyle = bg;
+  function drawAirScene(c, w, h, isHeli, hud, timeSec) {
+    c.fillStyle = "#08101c";
     c.fillRect(0, 0, w, h);
 
     const cx = w * 0.5;
-    const cy = h * 0.56;
-    const r = Math.min(w, h) * 0.34;
+    const cy = h * 0.54;
+    const r = Math.min(w, h) * 0.36;
     const alt = hud && Number.isFinite(hud.alt_m) ? Math.max(0, hud.alt_m) : 0;
 
-    // Radar compass ring
-    c.strokeStyle = "rgba(96, 165, 250, 0.24)";
+    c.strokeStyle = "rgba(96,165,250,0.24)";
     c.lineWidth = 1.4;
     c.beginPath();
     c.arc(cx, cy, r, 0, Math.PI * 2);
     c.stroke();
-    c.strokeStyle = "rgba(255, 255, 255, 0.08)";
+    c.strokeStyle = "rgba(255,255,255,0.08)";
     c.beginPath();
     c.arc(cx, cy, r * 0.56, 0, Math.PI * 2);
     c.stroke();
 
-    // Forward flight corridor ribbon
     if (hud && hud.engaged) {
       const fg = c.createLinearGradient(0, cy - r * 1.15, 0, cy);
-      fg.addColorStop(0, "rgba(59, 130, 246, 0)");
-      fg.addColorStop(1, "rgba(59, 130, 246, 0.35)");
+      fg.addColorStop(0, "rgba(59,130,246,0)");
+      fg.addColorStop(1, "rgba(59,130,246,0.36)");
       c.fillStyle = fg;
       c.beginPath();
-      c.moveTo(cx - 12, cy);
-      c.lineTo(cx + 12, cy);
-      c.lineTo(cx + 4, cy - r * 1.15);
-      c.lineTo(cx - 4, cy - r * 1.15);
+      c.moveTo(cx - 10, cy);
+      c.lineTo(cx + 10, cy);
+      c.lineTo(cx + 3, cy - r * 1.15);
+      c.lineTo(cx - 3, cy - r * 1.15);
       c.closePath();
       c.fill();
     }
 
-    // Ground shadow offset by altitude
-    const shOff = clamp(alt * 0.08, 4, 22);
-    c.fillStyle = "rgba(0, 0, 0, 0.32)";
+    const shOff = clamp(alt * 0.08, 4, 20);
+    c.fillStyle = "rgba(0,0,0,0.32)";
     c.beginPath();
-    c.ellipse(cx + shOff * 0.7, cy + shOff, 14, 7, 0, 0, Math.PI * 2);
+    c.ellipse(cx + shOff * 0.7, cy + shOff, 12, 6, 0, 0, Math.PI * 2);
     c.fill();
 
-    // Aircraft silhouette
     c.save();
     c.translate(cx, cy);
-    if (kind === 4) {
-      // Helicopter fuselage + tail + spinning rotor blur
+    if (isHeli) {
       c.fillStyle = "#e2e8f0";
-      drawRoundedRect(c, -8, -16, 16, 26, 8);
+      drawRoundedRect(c, -7, -14, 14, 22, 7);
       c.fill();
-      c.fillRect(-2.5, 8, 5, 18);
-      c.fillRect(-8, 22, 16, 3);
+      c.fillRect(-2, 7, 4, 16);
+      c.fillRect(-7, 20, 14, 2.5);
       const ang = reducedMotion ? 0.6 : timeSec * 14;
-      c.strokeStyle = "rgba(226, 232, 240, 0.7)";
-      c.lineWidth = 2.4;
+      c.strokeStyle = "rgba(226,232,240,0.72)";
+      c.lineWidth = 2.2;
       for (const a of [ang, ang + Math.PI * 0.5]) {
-        c.beginPath();
-        c.moveTo(Math.cos(a) * -28, Math.sin(a) * -28);
-        c.lineTo(Math.cos(a) * 28, Math.sin(a) * 28);
-        c.stroke();
+        drawSegment(c, Math.cos(a) * -24, Math.sin(a) * -24, Math.cos(a) * 24, Math.sin(a) * 24, "rgba(226,232,240,0.72)", 2.2);
       }
     } else {
-      // Swept-wing plane
       c.fillStyle = "#e2e8f0";
       c.beginPath();
-      c.moveTo(0, -28);
-      c.lineTo(6, -6);
-      c.lineTo(34, 8);
-      c.lineTo(32, 13);
-      c.lineTo(6, 4);
-      c.lineTo(4, 20);
-      c.lineTo(14, 26);
-      c.lineTo(13, 30);
-      c.lineTo(0, 26);
-      c.lineTo(-13, 30);
-      c.lineTo(-14, 26);
-      c.lineTo(-4, 20);
-      c.lineTo(-6, 4);
-      c.lineTo(-32, 13);
-      c.lineTo(-34, 8);
-      c.lineTo(-6, -6);
+      c.moveTo(0, -24);
+      c.lineTo(5, -5);
+      c.lineTo(29, 7);
+      c.lineTo(27, 11);
+      c.lineTo(5, 3.5);
+      c.lineTo(3.5, 17);
+      c.lineTo(12, 22);
+      c.lineTo(11, 25);
+      c.lineTo(0, 22);
+      c.lineTo(-11, 25);
+      c.lineTo(-12, 22);
+      c.lineTo(-3.5, 17);
+      c.lineTo(-5, 3.5);
+      c.lineTo(-27, 11);
+      c.lineTo(-29, 7);
+      c.lineTo(-5, -5);
       c.closePath();
       c.fill();
-      // Nav lights
-      c.fillStyle = "#ef4444";
-      c.beginPath();
-      c.arc(-32, 10, 2.5, 0, Math.PI * 2);
-      c.fill();
-      c.fillStyle = "#22c55e";
-      c.beginPath();
-      c.arc(32, 10, 2.5, 0, Math.PI * 2);
-      c.fill();
+      drawCircle(c, -27, 8.5, 2.3, "#ef4444");
+      drawCircle(c, 27, 8.5, 2.3, "#22c55e");
     }
     c.restore();
   }
@@ -1104,11 +948,10 @@
     }
     state.rafId = window.requestAnimationFrame(renderFrame);
 
-    const dt = state.lastFrameMs ? Math.min(0.1, (nowMs - state.lastFrameMs) / 1000) : 0.016;
+    const dt = state.lastFrameMs ? Math.min(0.1, Math.max(0.001, (nowMs - state.lastFrameMs) / 1000)) : 1 / 60;
     state.lastFrameMs = nowMs;
     const timeSec = nowMs / 1000;
 
-    // Periodic UI DOM refresh (~10 Hz) to pick up stale timeout / updates
     if (nowMs - state.lastUiSyncMs >= 100) {
       state.lastUiSyncMs = nowMs;
       updateDom();
@@ -1123,19 +966,42 @@
     const hud = live ? state.hud : null;
     const radar = live ? state.radar : null;
     const gps = live ? state.gps : null;
-    const inVeh = live && (state.inVeh || (hud && hud.in_veh));
+    const inVeh = live && (state.inVeh || Boolean(hud && hud.in_veh));
     const kind = inVeh && hud && Number.isFinite(hud.kind) ? Math.floor(hud.kind) : 1;
     const sid = live && hud && hud.state_id ? hud.state_id : live ? "off" : "waiting";
+    const isBoat = inVeh && kind === 3;
+    const engaged = Boolean(hud && hud.engaged);
 
-    const P = makeProjector(w, h);
-
-    if (inVeh && kind === 3) {
-      drawWaterScene(ctx, w, h, P, radar, hud, timeSec);
+    if (inVeh && (kind === 4 || kind === 5)) {
+      drawAirScene(ctx, w, h, kind === 4, hud, timeSec);
       return;
     }
-    if (inVeh && (kind === 4 || kind === 5)) {
-      drawAirScene(ctx, w, h, kind, hud, timeSec);
-      return;
+
+    smoothCurveBins(dt, gps, live, timeSec);
+    const P = makeProjector(w, h);
+    drawBackground(ctx, w, h, isBoat, sid);
+
+    // Collect & sort radar vehicles
+    const aheadCars = [];
+    const rearCars = [];
+    let leadFwd = null;
+    if (live && radar && Array.isArray(radar.cars)) {
+      for (let i = 0; i < radar.cars.length; i++) {
+        const c = radar.cars[i];
+        if (!Array.isArray(c) || c.length < 6) continue;
+        const fwd = Number(c[0]) || 0;
+        const lat = Number(c[1]) || 0;
+        if (fwd >= -4.0 && fwd <= 65.0 && Math.abs(lat) <= 10.5) {
+          if (fwd > 0.0) {
+            aheadCars.push(c);
+            if ((Number(c[4]) || 0) === 1) leadFwd = fwd;
+          } else {
+            rearCars.push(c);
+          }
+        }
+      }
+      aheadCars.sort((a, b) => (Number(b[0]) || 0) - (Number(a[0]) || 0));
+      rearCars.sort((a, b) => (Number(b[0]) || 0) - (Number(a[0]) || 0));
     }
 
     const spdKmh =
@@ -1144,97 +1010,357 @@
         : radar && Number.isFinite(radar.spd)
           ? radar.spd * 3.6
           : 0;
-    const speedMps = spdKmh / 3.6;
+    const spdMps = spdKmh / 3.6;
+    if (!reducedMotion && (spdMps > 0.3 || !live)) {
+      state.scrollPhase = (state.scrollPhase + (live ? spdMps : 7.5) * dt * 0.85) % 12.0;
+    }
 
-    // Smooth ego brake light indicator
-    const decel = (state.prevSpdKmh - spdKmh) / Math.max(dt, 0.05);
-    state.prevSpdKmh = spdKmh;
-    const wantBrake = live && inVeh && (sid === "light" || decel > 6.5 || (hud && hud.engaged && spdKmh < 2.5));
-    state.brakingSmoothed += ((wantBrake ? 1 : 0) - state.brakingSmoothed) * Math.min(1, dt * 8);
+    // Real lane count & ego lateral smoothing (ported from fsd_ui.luau)
+    let roadLanes = clamp(state.lanes || 2, 1, 3);
+    const prevEl = state.egoLatSmooth;
+    state.egoLatSmooth = state.latOk
+      ? prevEl + (state.egoLat - prevEl) * clamp(dt * 6.0, 0.05, 0.4)
+      : prevEl * 0.92;
 
-    const center = buildRoadCenter(gps, state.egoLat, state.latOk, timeSec, live);
-    drawRoadSurface(ctx, w, h, P, center, clamp(state.lanes || 2, 1, 3), live, speedMps, timeSec, sid);
+    let seenLeftSame = false;
+    let seenRightSame = false;
+    for (const c of aheadCars.concat(rearCars)) {
+      if ((Number(c[3]) || 0) === 1) {
+        const clat = Number(c[1]) || 0;
+        if (clat >= -5.6 && clat <= -1.9) seenLeftSame = true;
+        if (clat >= 1.9 && clat <= 5.6) seenRightSame = true;
+      }
+    }
+    if (seenLeftSame) state.laneLeftAtMs = nowMs;
+    if (seenRightSame) state.laneRightAtMs = nowMs;
+    const leftCarMem = nowMs - state.laneLeftAtMs < 5000;
+    const rightCarMem = nowMs - state.laneRightAtMs < 5000;
+    if ((leftCarMem || rightCarMem) && roadLanes < 2) roadLanes = 2;
 
-    // Draw gap bar on road ahead if lead vehicle exists
-    if (live && radar && Array.isArray(radar.cars)) {
-      const leadCar = radar.cars.find((v) => Array.isArray(v) && v.length >= 5 && v[4] === 1);
-      if (leadCar) {
-        const lhl = clamp(leadCar.length >= 7 ? Number(leadCar[6]) || 2.35 : 2.35, 0.8, 12.0);
-        const lhw = clamp(Number(leadCar[2]) || 1.0, 0.4, 3.2);
-        const lf = clamp(Number(leadCar[0]) || 0, 3, 62);
-        const ll = Number(leadCar[1]) || 0;
-        const pA = P.proj(lf - lhl - 0.5, ll - lhw - 0.25);
-        const pB = P.proj(lf - lhl - 0.5, ll + lhw + 0.25);
-        ctx.strokeStyle = "rgba(96, 165, 250, 0.65)";
-        ctx.lineWidth = 2.2;
+    let closeOncLeft = false;
+    for (const c of aheadCars) {
+      if ((Number(c[3]) || 0) === -1) {
+        const clat = Number(c[1]) || 0;
+        if (clat >= -4.8 && clat <= -1.35) {
+          closeOncLeft = true;
+          break;
+        }
+      }
+    }
+    if (closeOncLeft) state.closeOncAtMs = nowMs;
+    const showOncoming = closeOncLeft || nowMs - state.closeOncAtMs < 8000;
+
+    // Resolve same-direction neighboring lanes around ego lane (0.0)
+    const extra = Math.max(0, roadLanes - 1);
+    let leftSame = 0;
+    let rightSame = 0;
+    if (leftCarMem && !rightCarMem) {
+      leftSame = Math.max(1, extra);
+      state.lastLaneSide = "right";
+    } else if (rightCarMem && !leftCarMem) {
+      rightSame = Math.max(1, extra);
+      state.lastLaneSide = "left";
+    } else if (leftCarMem && rightCarMem) {
+      leftSame = 1;
+      rightSame = Math.max(1, extra - 1);
+      state.lastLaneSide = "mid";
+    } else if (extra === 1) {
+      if (state.latOk && state.egoLatSmooth > 0.65) {
+        leftSame = 1;
+        state.lastLaneSide = "right";
+      } else if (state.latOk && state.egoLatSmooth < -0.65) {
+        rightSame = 1;
+        state.lastLaneSide = "left";
+      } else if (state.lastLaneSide === "right") {
+        leftSame = 1;
+      } else {
+        rightSame = 1;
+      }
+    } else if (extra >= 2) {
+      if (state.latOk && state.egoLatSmooth > 2.0) leftSame = 2;
+      else if (state.latOk && state.egoLatSmooth < -2.0) rightSame = 2;
+      else {
+        leftSame = 1;
+        rightSame = 1;
+      }
+    }
+
+    // Safe arc-length cutoff before a U-turn folds back behind ego (never twists/pinches!)
+    let roadMaxS = 60.0;
+    for (let sChk = 8.0; sChk <= 60.0; sChk += 2.0) {
+      const fr = curveFrameAt(sChk);
+      if (fr[0] < 0.0 || fr[3] < -0.15) {
+        roadMaxS = Math.max(8.0, sChk - 2.0);
+        break;
+      }
+    }
+
+    if (isBoat) {
+      let sW = -state.scrollPhase;
+      while (sW < roadMaxS) {
+        if (sW >= 0) {
+          const p0 = P.proj(-10.5, sW + EGO_PROJ_FWD);
+          const p1 = P.proj(10.5, sW + EGO_PROJ_FWD);
+          drawSegment(ctx, p0.x, p0.y, p1.x, p1.y, "rgba(61,158,214,0.14)", 1.0 + 0.5 * p0.s);
+        }
+        sW += 10.0;
+      }
+    } else {
+      // Asphalt road polygon following real smoothed curve normal frame
+      const outerL = -(leftSame * 3.6 + 1.8) - (showOncoming ? 3.6 : 0);
+      const outerR = rightSame * 3.6 + 1.8;
+      const polyL = [];
+      const polyR = [];
+      for (let sM = 0.0; sM <= roadMaxS; sM += 3.0) {
+        const [cf, cl, nf, nl] = curveFrameAt(sM);
+        if (cf < -1.0) continue;
+        const kl = 1.0 - 0.35 * clamp((Math.abs(nf) - 0.55) / 0.45, 0.0, 1.0);
+        const lOff = outerL * kl;
+        const rOff = outerR * kl;
+        polyL.push(P.proj(cl + nl * lOff, cf + nf * lOff + EGO_PROJ_FWD));
+        polyR.push(P.proj(cl + nl * rOff, cf + nf * rOff + EGO_PROJ_FWD));
+      }
+      if (polyL.length >= 2) {
+        const rg = ctx.createLinearGradient(0, P.hy, 0, P.by);
+        rg.addColorStop(0, "rgba(22,28,38,0.12)");
+        rg.addColorStop(0.28, "rgba(26,32,44,0.58)");
+        rg.addColorStop(1, "rgba(22,28,39,0.88)");
+        ctx.fillStyle = rg;
         ctx.beginPath();
-        ctx.moveTo(pA.x, pA.y);
-        ctx.lineTo(pB.x, pB.y);
+        ctx.moveTo(polyL[0].x, polyL[0].y);
+        for (let i = 1; i < polyL.length; i++) ctx.lineTo(polyL[i].x, polyL[i].y);
+        for (let i = polyR.length - 1; i >= 0; i--) ctx.lineTo(polyR[i].x, polyR[i].y);
+        ctx.closePath();
+        ctx.fill();
+      }
+
+      // Lane markings around ego lane (0.0)
+      const laneDefs = [];
+      const yellowLat = -(leftSame * 3.6 + 1.8);
+      if (showOncoming) {
+        laneDefs.push({ lat: yellowLat - 3.6, kind: "edge" });
+        laneDefs.push({ lat: yellowLat, kind: "amber_dash" });
+      } else {
+        laneDefs.push({ lat: yellowLat, kind: "amber_solid" });
+      }
+      for (let i = leftSame; i >= 1; i--) laneDefs.push({ lat: -i * 3.6 + 1.8, kind: "dash" });
+      for (let i = 1; i <= rightSame; i++) laneDefs.push({ lat: i * 3.6 - 1.8, kind: "dash" });
+      laneDefs.push({ lat: rightSame * 3.6 + 1.8, kind: "edge" });
+
+      for (const ld of laneDefs) {
+        if (ld.kind === "edge" || ld.kind === "amber_solid") {
+          const col = ld.kind === "amber_solid" ? "rgba(245,158,11,0.56)" : "rgba(255,255,255,0.28)";
+          let prev = null;
+          for (let sM = 0.0; sM <= roadMaxS; sM += 3.0) {
+            const [cf, cl, nf, nl] = curveFrameAt(sM);
+            if (cf >= -1.0) {
+              const kl = 1.0 - 0.35 * clamp((Math.abs(nf) - 0.55) / 0.45, 0.0, 1.0);
+              const pt = P.proj(cl + nl * (ld.lat * kl), cf + nf * (ld.lat * kl) + EGO_PROJ_FWD);
+              if (prev) drawSegment(ctx, prev.x, prev.y, pt.x, pt.y, col, 1.0 + 0.7 * pt.s);
+              prev = pt;
+            } else {
+              prev = null;
+            }
+          }
+        } else {
+          const col = ld.kind === "amber_dash" ? "rgba(245,158,11,0.44)" : "rgba(255,255,255,0.26)";
+          let sD = -state.scrollPhase;
+          while (sD < roadMaxS) {
+            const d0 = Math.max(0.0, sD);
+            const d1 = Math.min(roadMaxS, sD + 5.2);
+            if (d1 > d0) {
+              const [cf0, cl0, nf0, nl0] = curveFrameAt(d0);
+              const [cf1, cl1, nf1, nl1] = curveFrameAt(d1);
+              if (cf0 >= -1.0 && cf1 >= -1.0) {
+                const k0 = 1.0 - 0.35 * clamp((Math.abs(nf0) - 0.55) / 0.45, 0.0, 1.0);
+                const k1 = 1.0 - 0.35 * clamp((Math.abs(nf1) - 0.55) / 0.45, 0.0, 1.0);
+                const p0 = P.proj(cl0 + nl0 * (ld.lat * k0), cf0 + nf0 * (ld.lat * k0) + EGO_PROJ_FWD);
+                const p1 = P.proj(cl1 + nl1 * (ld.lat * k1), cf1 + nf1 * (ld.lat * k1) + EGO_PROJ_FWD);
+                drawSegment(ctx, p0.x, p0.y, p1.x, p1.y, col, 1.0 + 0.6 * p0.s);
+              }
+            }
+            sD += 12.0;
+          }
+        }
+      }
+
+      if (sid === "light" && roadMaxS >= 13.5) {
+        const [cf, cl, nf, nl] = curveFrameAt(13.5);
+        const p0 = P.proj(cl - nl * 1.75, cf - nf * 1.75 + EGO_PROJ_FWD);
+        const p1 = P.proj(cl + nl * 1.75, cf + nf * 1.75 + EGO_PROJ_FWD);
+        drawSegment(ctx, p0.x, p0.y, p1.x, p1.y, "rgba(240,69,69,0.92)", 2.8);
+      }
+    }
+
+    // Glowing FSD path ribbon (exact layered glow from fsd_ui.luau)
+    if (engaged || !live) {
+      const maxS = Math.min(roadMaxS, sid === "light" ? 14.5 : sid === "parking" ? 26.0 : 60.0);
+      const rgb = engaged ? stateRgb(sid) : [96, 165, 250];
+      const ribAlphaScale = engaged ? 1.0 : 0.34;
+      let prev = null;
+      for (let sM = 0.0; sM <= maxS; sM += 2.5) {
+        let shift = 0.0;
+        if (sid === "parking") {
+          const k = clamp((sM - 4.0) / 18.0, 0.0, 1.0);
+          shift = 1.9 * k * k * (3.0 - 2.0 * k);
+        }
+        const [cf, cl, nf, nl] = isBoat ? [sM, 0.0, 0.0, 1.0] : curveFrameAt(sM);
+        if (cf >= -1.0) {
+          const hw = 0.88 * (1.0 - sM / 120.0);
+          const lOff = shift - hw;
+          const rOff = shift + hw;
+          const pL = P.proj(cl + nl * lOff, cf + nf * lOff + EGO_PROJ_FWD);
+          const pR = P.proj(cl + nl * rOff, cf + nf * rOff + EGO_PROJ_FWD);
+          if (prev) {
+            const pmx = (prev.l.x + prev.r.x) * 0.5;
+            const pmy = (prev.l.y + prev.r.y) * 0.5;
+            const mx = (pL.x + pR.x) * 0.5;
+            const my = (pL.y + pR.y) * 0.5;
+            const cwRib = Math.max(3.0, Math.hypot(pR.x - pL.x, pR.y - pL.y));
+            drawSegment(ctx, pmx, pmy, mx, my, rgba(rgb, 0.12 * ribAlphaScale), cwRib * 1.14);
+            drawSegment(ctx, pmx, pmy, mx, my, rgba(rgb, 0.24 * ribAlphaScale), cwRib * 0.62);
+            drawSegment(ctx, pmx, pmy, mx, my, rgba(rgb, 0.58 * ribAlphaScale), Math.max(1.2, 2.2 * pL.s));
+            drawSegment(ctx, prev.l.x, prev.l.y, pL.x, pL.y, rgba(rgb, 0.88 * ribAlphaScale), Math.max(1.0, 1.4 * pL.s));
+            drawSegment(ctx, prev.r.x, prev.r.y, pR.x, pR.y, rgba(rgb, 0.88 * ribAlphaScale), Math.max(1.0, 1.4 * pL.s));
+          }
+          prev = { l: pL, r: pR };
+        } else {
+          prev = null;
+        }
+      }
+
+      // Pulsing amber overtake directional arrow
+      if (sid === "overtake" && hud) {
+        const ovSign = (Number(hud.overtake_dir) || 0) >= 0 ? -1.0 : 1.0;
+        const pulse = reducedMotion ? 1.0 : 0.72 + 0.28 * Math.sin(nowMs * 0.008);
+        const p0 = P.proj(ovSign * 0.15, 2.8 + EGO_PROJ_FWD);
+        const p1 = P.proj(ovSign * 1.45, 7.6 + EGO_PROJ_FWD);
+        drawSegment(ctx, p0.x, p0.y, p1.x, p1.y, "rgba(250,184,41," + (0.28 * pulse).toFixed(2) + ")", Math.max(5, 8.5 * p0.s));
+        drawSegment(ctx, p0.x, p0.y, p1.x, p1.y, "rgba(255,204,61," + (0.96 * pulse).toFixed(2) + ")", Math.max(2.2, 3.4 * p0.s));
+        const vx = p1.x - p0.x;
+        const vy = p1.y - p0.y;
+        const vlen = Math.hypot(vx, vy);
+        if (vlen > 2) {
+          const ux = vx / vlen;
+          const uy = vy / vlen;
+          const px = -uy;
+          const py = ux;
+          const hLen = Math.max(7, 11.5 * p1.s);
+          const hW = Math.max(5, 8 * p1.s);
+          drawSegment(ctx, p1.x, p1.y, p1.x - ux * hLen + px * hW, p1.y - uy * hLen + py * hW, "rgba(255,204,61," + (0.96 * pulse).toFixed(2) + ")", Math.max(2.2, 3.2 * p1.s));
+          drawSegment(ctx, p1.x, p1.y, p1.x - ux * hLen - px * hW, p1.y - uy * hLen - py * hW, "rgba(255,204,61," + (0.96 * pulse).toFixed(2) + ")", Math.max(2.2, 3.2 * p1.s));
+        }
+      }
+
+      if (sid === "parking") {
+        const [cf, cl, nf, nl] = curveFrameAt(24.0);
+        const p0 = P.proj(cl + nl * 0.6, cf + nf * 0.6 + EGO_PROJ_FWD);
+        const p1 = P.proj(cl + nl * 3.2, cf + nf * 3.2 + EGO_PROJ_FWD);
+        const bw = Math.max(10, Math.abs(p1.x - p0.x) + 8);
+        const bh = Math.max(10, Math.abs(p1.y - p0.y) + 12);
+        ctx.strokeStyle = "rgba(34,197,94,0.82)";
+        ctx.fillStyle = "rgba(34,197,94,0.14)";
+        ctx.lineWidth = 1.6;
+        drawRoundedRect(ctx, (p0.x + p1.x) * 0.5 - bw * 0.5, (p0.y + p1.y) * 0.5 - bh * 0.5, bw, bh, 4);
+        ctx.fill();
         ctx.stroke();
       }
-
-      // Painter's order: draw farthest vehicles first
-      const sorted = radar.cars
-        .filter((v) => Array.isArray(v) && v.length >= 6)
-        .slice()
-        .sort((a, b) => (Number(b[0]) || 0) - (Number(a[0]) || 0));
-
-      for (let i = 0; i < sorted.length; i++) {
-        const v = sorted[i];
-        const vf = Number(v[0]) || 0;
-        const vl = Number(v[1]) || 0;
-        const vhw = clamp(Number(v[2]) || 1.0, 0.4, 3.2);
-        const vdir = Number(v[3]) || 0;
-        const visLead = v[4] === 1;
-        const vblk = Number(v[5]) || 0;
-        const vhl = clamp(v.length >= 7 ? Number(v[6]) || 2.35 : 2.35, 0.8, 12.0);
-        const otherSlow =
-          vdir === 1 &&
-          visLead &&
-          radar.as !== undefined &&
-          Number(radar.as) >= 0 &&
-          Number(radar.as) < Math.max(2, speedMps * 0.72);
-        drawVehicle(ctx, P, {
-          fwd: vf,
-          lat: vl,
-          hw: vhw,
-          hl: vhl,
-          dir: vdir,
-          isLead: visLead,
-          blk: vblk,
-          isEgo: false,
-          egoKind: kind,
-          braking: otherSlow,
-          timeSec,
-        });
-      }
     }
 
-    // On-foot pedestrians
-    if (live && radar && Array.isArray(radar.peds)) {
-      for (let i = 0; i < radar.peds.length; i++) {
-        const p = radar.peds[i];
+    // Smooth ego brake detection
+    const decel = (state.prevSpdKmh - spdKmh) / Math.max(dt, 0.05);
+    state.prevSpdKmh = spdKmh;
+    const wantBrake = live && inVeh && (sid === "light" || decel > 6.5 || (engaged && spdKmh < 2.5));
+    state.brakingSmoothed += ((wantBrake ? 1 : 0) - state.brakingSmoothed) * Math.min(1, dt * 8);
+    const blinkOn = Math.floor(nowMs / 240) % 2 === 0;
+
+    // On-foot pedestrians (sorted back-to-front, skipped on water)
+    if (!isBoat && live && radar && Array.isArray(radar.peds)) {
+      const peds = [];
+      for (const p of radar.peds) {
         if (!Array.isArray(p) || p.length < 2) continue;
-        drawPedestrian(ctx, P, Number(p[0]) || 0, Number(p[1]) || 0, timeSec);
+        const pf = Number(p[0]) || 0;
+        const pl = Number(p[1]) || 0;
+        if (pf >= -3.0 && pf <= 42.0 && Math.abs(pl) <= 11.5) peds.push({ fwd: pf, lat: pl });
+      }
+      peds.sort((a, b) => b.fwd - a.fwd);
+      for (const p of peds) {
+        const inLane = p.fwd > 0 && p.fwd < 24 && Math.abs(p.lat) < 2.1;
+        drawPedestrian(ctx, P, p.lat, clamp(p.fwd + EGO_PROJ_FWD, 0.9, 52.0), inLane);
       }
     }
 
-    // Ego vehicle (real dimensions when radar available)
-    const ml = radar && Number.isFinite(radar.ml) && radar.ml > 1 ? radar.ml : 4.7;
-    const mw = radar && Number.isFinite(radar.mw) && radar.mw > 0.5 ? radar.mw : 2.0;
+    const egoHw = radar && Number.isFinite(radar.mw) && radar.mw > 0.5 ? Math.max(0.42, radar.mw * 0.5) : 1.05;
+    const egoHl = radar && Number.isFinite(radar.ml) && radar.ml > 1.0 ? Math.max(1.0, radar.ml * 0.5) : 2.4;
+
+    const drawNpc = (c) => {
+      const fwd = Number(c[0]) || 0;
+      const lat = Number(c[1]) || 0;
+      const hw = clamp(Number(c[2]) || 1.0, 0.35, 3.2);
+      const dir = Number(c[3]) || 0;
+      const lead = (Number(c[4]) || 0) === 1;
+      const blk = Number(c[5]) || 0;
+      const hl = clamp(c.length >= 7 ? Number(c[6]) || 2.4 : 2.4, 0.8, 12.0);
+      // Keep ahead/lead cars visually clear of ego's front bumper even at bumper-to-bumper stops
+      const minAhead = lead || (fwd > 0 && Math.abs(lat) < egoHw + hw + 0.5)
+        ? EGO_PROJ_FWD + egoHl + hl + 1.2
+        : 1.4;
+      const drawFwd = clamp(Math.max(fwd + EGO_PROJ_FWD, fwd > 0 ? minAhead : 1.4), 1.4, 62.0);
+      if (dir === -1) {
+        drawVehicle(ctx, P, { lat, projFwd: drawFwd, hw, hl, br: "#ad4747", er: "#ef4444", isEgo: false, blk, oncoming: true, isLead: false, isBoat, braking: false, blinkOn });
+      } else if (lead) {
+        const er = sid === "light" || sid === "overtake" ? "#f59e0b" : "#60a5fa";
+        const otherSlow = radar && Number.isFinite(radar.as) && radar.as >= 0 && radar.as < Math.max(2, spdMps * 0.72);
+        drawVehicle(ctx, P, { lat, projFwd: drawFwd, hw, hl, br: "#78879e", er, isEgo: false, blk, oncoming: false, isLead: true, isBoat, braking: otherSlow, blinkOn });
+      } else {
+        drawVehicle(ctx, P, { lat, projFwd: drawFwd, hw, hl, br: "#647085", er: "rgba(255,255,255,0.92)", isEgo: false, blk, oncoming: false, isLead: false, isBoat, braking: false, blinkOn });
+      }
+    };
+
+    for (const c of aheadCars) drawNpc(c);
+
+    // Lead-car following gap bar between ego bumper and lead bumper (matches fsd_ui.luau)
+    const gapVal = radar && Number.isFinite(radar.ag) && radar.ag < 900 ? radar.ag : hud && Number.isFinite(hud.gap) ? hud.gap : 999;
+    if (leadFwd !== null && gapVal < 900) {
+      const midF = clamp(leadFwd * 0.5 + EGO_PROJ_FWD, EGO_PROJ_FWD + 2.4, 58.0);
+      const col = gapVal < 8 ? "rgba(240,69,69,0.78)" : gapVal < 18 ? "rgba(245,158,11,0.78)" : "rgba(96,165,250,0.74)";
+      const p0 = P.proj(-1.1, midF);
+      const p1 = P.proj(1.1, midF);
+      drawSegment(ctx, p0.x, p0.y, p1.x, p1.y, col, 2.0);
+    }
+
+    // Blind-spot flank bars beside ego
+    if (live && radar) {
+      if ((Number(radar.lsb) || 0) >= 0.5) {
+        const p0 = P.proj(-1.75, 3.5);
+        const p1 = P.proj(-1.75, 10.5);
+        drawSegment(ctx, p0.x, p0.y, p1.x, p1.y, "rgba(245,158,11,0.88)", 2.8);
+      }
+      if ((Number(radar.rsb) || 0) >= 0.5) {
+        const p0 = P.proj(1.75, 3.5);
+        const p1 = P.proj(1.75, 10.5);
+        drawSegment(ctx, p0.x, p0.y, p1.x, p1.y, "rgba(245,158,11,0.88)", 2.8);
+      }
+    }
+
+    // Ego vehicle (sleek real scale matching fsd_ui.luau)
     drawVehicle(ctx, P, {
-      fwd: 0,
-      lat: 0,
-      hw: mw * 0.5,
-      hl: ml * 0.5,
-      dir: 1,
-      isLead: false,
-      blk: hud ? Number(hud.blinker) || 0 : 0,
+      lat: 0.0,
+      projFwd: EGO_PROJ_FWD,
+      hw: egoHw,
+      hl: egoHl,
+      br: "#e6edf5",
+      er: engaged ? "#60a5fa" : "#94a3b8",
       isEgo: true,
-      egoKind: kind,
+      blk: hud ? Number(hud.blinker) || 0 : 0,
+      oncoming: false,
+      isLead: false,
+      isBoat,
       braking: state.brakingSmoothed > 0.35,
-      timeSec,
+      blinkOn,
     });
+
+    for (const c of rearCars) drawNpc(c);
   }
 
   function startLoop() {
@@ -1244,7 +1370,6 @@
     }
   }
 
-  // ---- Incoming Mod Message Handler ----
   function handleModData(data) {
     if (!data || typeof data !== "object") return;
     if (data.type !== "state" && !data.hud && !data.radar && !data.gps) return;
@@ -1256,8 +1381,7 @@
     if (Number.isFinite(data.ego_lat)) state.egoLat = data.ego_lat;
     if (typeof data.lat_ok === "boolean") state.latOk = data.lat_ok;
     if (data.hud !== undefined) state.hud = data.hud && typeof data.hud === "object" ? data.hud : null;
-    if (data.radar !== undefined)
-      state.radar = data.radar && typeof data.radar === "object" ? data.radar : null;
+    if (data.radar !== undefined) state.radar = data.radar && typeof data.radar === "object" ? data.radar : null;
     if (data.gps !== undefined) state.gps = data.gps && typeof data.gps === "object" ? data.gps : null;
 
     if (state.hud && (state.hud.cfg_lang === "es" || state.hud.cfg_lang === "en")) {
@@ -1266,7 +1390,40 @@
     updateDom();
   }
 
-  // ---- Control Handlers (Touch + D-Pad Enter/Space) ----
+  // ---- Collapsible Settings Drawer (D-pad / touch / Escape / Backspace friendly) ----
+  function setDrawerOpen(open) {
+    dom.settingsDrawer.classList.toggle("hidden", !open);
+    dom.drawerBackdrop.classList.toggle("hidden", !open);
+    dom.btnSettings.setAttribute("aria-expanded", open ? "true" : "false");
+    if (open) {
+      dom.togOvertake.focus();
+    }
+  }
+
+  dom.btnSettings.addEventListener("click", () => {
+    const isOpen = dom.btnSettings.getAttribute("aria-expanded") === "true";
+    setDrawerOpen(!isOpen);
+  });
+
+  dom.btnDrawerClose.addEventListener("click", () => {
+    setDrawerOpen(false);
+    dom.btnSettings.focus();
+  });
+
+  dom.drawerBackdrop.addEventListener("click", () => {
+    setDrawerOpen(false);
+    dom.btnSettings.focus();
+  });
+
+  window.addEventListener("keydown", (ev) => {
+    if ((ev.key === "Escape" || ev.key === "Backspace") && dom.btnSettings.getAttribute("aria-expanded") === "true") {
+      ev.preventDefault();
+      setDrawerOpen(false);
+      dom.btnSettings.focus();
+    }
+  });
+
+  // ---- Controls (Touch + D-Pad Enter/Space) ----
   dom.btnToggle.addEventListener("click", () => {
     if (!isLive() || !state.inVeh) return;
     send({ cmd: "toggle" });
@@ -1275,16 +1432,14 @@
   dom.modePills.forEach((btn) => {
     btn.addEventListener("click", () => {
       if (!isLive() || !state.inVeh) return;
-      const mode = clamp(Math.floor(Number(btn.dataset.mode) || 2), 1, 4);
-      send({ cmd: "mode", mode });
+      send({ cmd: "mode", mode: clamp(Math.floor(Number(btn.dataset.mode) || 2), 1, 4) });
     });
   });
 
   function bindToggle(btn, key) {
     btn.addEventListener("click", () => {
       if (!isLive()) return;
-      const cur = btn.getAttribute("aria-pressed") === "true";
-      const next = !cur;
+      const next = btn.getAttribute("aria-pressed") !== "true";
       btn.setAttribute("aria-pressed", next ? "true" : "false");
       send({ cmd: key, val: next });
     });
@@ -1295,8 +1450,7 @@
 
   dom.btnHeliAlt.addEventListener("click", () => {
     if (!isLive() || !state.inVeh) return;
-    const cur =
-      state.hud && Number.isFinite(state.hud.cfg_heli_alt) ? Math.round(state.hud.cfg_heli_alt) : 80;
+    const cur = state.hud && Number.isFinite(state.hud.cfg_heli_alt) ? Math.round(state.hud.cfg_heli_alt) : 80;
     let next = HELI_ALTS[0];
     for (let i = 0; i < HELI_ALTS.length; i++) {
       if (HELI_ALTS[i] > cur + 5) {
@@ -1307,14 +1461,11 @@
     send({ cmd: "heli_alt", val: next });
   });
 
-  // ---- Glass Car Screen Bridge Wiring ----
   if (carApi && typeof carApi.on === "function") {
     carApi.on("told", handleModData);
     carApi.on("mod", (here) => {
       state.modHere = Boolean(here);
-      if (state.modHere) {
-        send({ cmd: "sync" });
-      }
+      if (state.modHere) send({ cmd: "sync" });
       updateDom();
     });
     carApi.on("shown", (vis) => {
@@ -1328,18 +1479,11 @@
       }
     });
     if (carApi.ready && typeof carApi.ready.then === "function") {
-      carApi.ready
-        .then(() => {
-          send({ cmd: "sync" });
-          updateDom();
-        })
-        .catch(() => {});
+      carApi.ready.then(() => { send({ cmd: "sync" }); updateDom(); }).catch(() => {});
     }
   }
 
-  window.addEventListener("resize", () => {
-    resizeCanvas();
-  });
+  window.addEventListener("resize", resizeCanvas);
 
   updateDom();
   resizeCanvas();
