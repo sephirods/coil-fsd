@@ -42,6 +42,19 @@ jobs:
         run: |
           TAG="${{ github.event.inputs.tag || github.ref_name }}"
           echo "TAG=$TAG" >> "$GITHUB_ENV"
+          mkdir -p "dist/Optional - Glass Car Screen/coil-fsd"
+          cp -r integrations/glass-car-screen/coil-fsd/* "dist/Optional - Glass Car Screen/coil-fsd/"
+          printf '%s\n' \
+            "Optional Glass Car Screen Dashboard App for Coil FSD" \
+            "" \
+            "If you use Glass Car Screen (https://github.com/VantageXV/glass-car-screen)," \
+            "copy the 'coil-fsd' folder into your 'car-screen/apps/' folder." \
+            "" \
+            "Supported vehicles (engine running): Benefactor Dubsta, Obey Animus," \
+            "Benefactor Schafter S, and Enus Paragon." \
+            "" \
+            "If you do NOT use Glass Car Screen, simply ignore/delete this folder." \
+            > "dist/Optional - Glass Car Screen/README.txt"
           (cd dist && zip -r "../CoilFSD-${TAG}.zip" .)
           mkdir -p gcs_dist/coil-fsd
           cp -r integrations/glass-car-screen/coil-fsd/* gcs_dist/coil-fsd/
