@@ -60,8 +60,14 @@ jobs:
               "1. Download **\`CoilFSD-${TAG}.zip\`** below." \
               "2. Extract it directly into your VISE/LARP **\`bin\`** folder (\`plugins/fsd-radar.asi\`, \`scripts/fsd.luau\`, \`scripts/lib/fsd_ui.luau\`)." \
               "" \
-              "### What's New" \
-              "- **See [README.md](https://github.com/sephirods/coil-fsd#readme)** for full features, controls, and credits." \
+              "### What's New in ${TAG}" \
+              "- **Native Boat Autopilot (Experimental):** Switched watercraft navigation to \`TASK::_TASK_VEHICLE_SAIL_TO_COORD\` with forward/shore-avoidance flags (\`15\`)." \
+              "- **Dedicated Water HUD:** Replaces road asphalt, lane markings, traffic-light stop bar, and \`LIM/MAX\` speed sign with an open-water radar view and centered course ribbon." \
+              "- **Boat Silhouettes & Cleaner Water Radar:** Nearby boats and yachts render with boat silhouettes instead of car/truck shapes, and on-foot pedestrian icons are hidden while on water." \
+              "- **Boat Mode UI:** Hides \`Street / Cruise / Fast / Race\` labels in the widget, F1 panel, and D-pad mode notifications while driving a boat or jet ski." \
+              "" \
+              "### Known Limitation" \
+              "- Boat autopilot is still experimental and not 100% perfect in tight turns or narrow docks due to limited documentation for GTA VI \`1.0.2.1\` watercraft natives. Car driving behavior is unchanged." \
               > release_notes.md
             gh release create "$TAG" \
               "CoilFSD-${TAG}.zip" \

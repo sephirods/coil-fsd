@@ -51,7 +51,7 @@ Drive across Vice City without touching the wheel. **Coil FSD** is a standalone 
 
 ## Quick Install
 
-1. Download **`CoilFSD-v1.1.0.zip`** from the [latest release](https://github.com/sephirods/coil-fsd/releases/latest).
+1. Download **`CoilFSD-v1.1.1.zip`** from the [latest release](https://github.com/sephirods/coil-fsd/releases/latest).
 2. Extract the zip directly into your VISE/LARP **`bin`** folder.
    - It places `plugins/fsd-radar.asi`, `scripts/fsd.luau`, and `scripts/lib/fsd_ui.luau`.
 3. Launch the game, get in a vehicle, set a waypoint on the map, and press **`LB + D-Pad Right`** (or **`Numpad 1`**).

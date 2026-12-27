@@ -1,4 +1,4 @@
--- Coil FSD v1.1.0 — Standalone Full Self-Driving script for GTA VI 1.0.2.1 (VISE Luau)
+-- Coil FSD v1.1.1 — Standalone Full Self-Driving script for GTA VI 1.0.2.1 (VISE Luau)
 -- Pairs with plugins/fsd-radar.asi ("fsd:radar", "fsd:hud", "fsd:toast", "fsd:cmd").
 --
 -- Attribution: Driving-math helpers (clamp/fade/across_along/wet_factor/hold_power/
@@ -2299,34 +2299,26 @@ local function give_drive_task(me: string, veh: string, dest_x: number, dest_y: 
     apply_driver_stats(me, mode)
 
     if state.kind == 3 then
-        ap_using_gps = false
         try_call("VEHICLE::SET_VEHICLE_ENGINE_ON", "h,b,b,b->", veh, true, true, false)
-        local boat_style = AP_GPS_STYLES[mode] or CRUISE_STYLE
         local ok_bm = try_call(
-            "TASK::TASK_BOAT_MISSION",
-            "h,h,h,h,v3,i32,f32,i32,f32,i32->",
+            "TASK::_TASK_VEHICLE_SAIL_TO_COORD",
+            "h,h,v3,f32,i32->",
             me,
             veh,
-            ZERO_HANDLE,
-            ZERO_HANDLE,
             dest_x,
             dest_y,
             dest_z,
-            BOAT_MISSION_GOTO,
             pace,
-            boat_style,
-            AP_BOAT_ARRIVE_DIST * 0.5,
-            0
+            15
         )
+        ap_using_gps = ok_bm
         vise.log(string.format(
-            "fsd: boat_mission -> (%.1f, %.1f, %.1f) src=%s mode=%s pace=%.1f style=0x%X ok=%s",
+            "fsd: boat_sail -> (%.1f, %.1f, %.1f) src=%s pace=%.1f sig=h,h,v3,f32,i32 flags=15 ok=%s",
             dest_x,
             dest_y,
             dest_z,
             dest_src or "reissue",
-            AP_MODE_NAMES[mode],
             pace,
-            boat_style,
             tostring(ok_bm)
         ))
         return ok_bm
@@ -2732,7 +2724,7 @@ local function drive(dt: number)
                         st_any.gps_pending_since_ms = -1.0
                         ap_check_at = now_ms + 1000.0
                         if say ~= nil then
-                            say = "Autodrive: " .. AP_MODE_NAMES[ap_speed_mode] .. " (brake to take over)"
+                            say = "Autodrive: " .. (if state.kind == 3 then "Boat mode" else AP_MODE_NAMES[ap_speed_mode]) .. " (brake to take over)"
                         end
                     elseif gps_event_fresh() and st_any.gps.pending == true then
                         -- Slot 0 still computing: hold brief pending retry (up to 1.5 s) instead of getting stuck.
@@ -2776,7 +2768,7 @@ local function drive(dt: number)
                 local ok_task = give_drive_task(me, veh, dx, dy, dz, ap_speed_mode, want_gps, dest_src)
                 if ok_task then
                     ap_check_at = now_ms + 1000.0
-                    vise.log("fsd: mode switch restart -> " .. AP_MODE_NAMES[ap_speed_mode])
+                    vise.log("fsd: mode switch restart -> " .. (if state.kind == 3 then "Boat mode" else AP_MODE_NAMES[ap_speed_mode]))
                 elseif gps_event_fresh() and st_any.gps.pending == true then
                     st_any.gps_pending_since_ms = now_ms
                 else
@@ -3713,7 +3705,7 @@ end
 end
 
 -- ---- lifecycle & Coil FSD event-bus bridge ----------------------------------------------------------------
-vise.log("fsd: Coil FSD v1.1.0 loaded (F1 panel | LB+D-Pad L/R or Numpad 1 | W/S or LT/RT to cancel)")
+vise.log("fsd: Coil FSD v1.1.1 loaded (F1 panel | LB+D-Pad L/R or Numpad 1 | W/S or LT/RT to cancel)")
 
 local function cycle_autodrive(dir: number)
     if not cfg.on then
@@ -3723,6 +3715,9 @@ local function cycle_autodrive(dir: number)
         ap_speed_mode = clamp(cfg.default_mode, 1, #AP_MODE_NAMES)
         ask = 2
     elseif state.auto == 2 then
+        if state.kind == 3 then
+            return
+        end
         local nxt = ap_speed_mode + dir
         if nxt > #AP_MODE_NAMES then
             nxt = 1

@@ -789,11 +789,17 @@ local function draw_radar_box(ox, oy, rw, rh, dt: number)
     local EGO_PROJ_FWD = 7.0
     local PROJ_MAX_FWD = 64.0
     ui_smooth_curve_bins(dt)
+    local is_boat = (B.state.kind == 3)
     vise.ui.push_clip_rect(ox, oy, rw, rh)
-    vise.ui.draw_rect(ox, oy, rw, rh, 0.035, 0.043, 0.062, 0.96, 14.0)
-    -- Multi-band horizon atmosphere mist (red-tinted on oncoming hazard)
+    if is_boat then
+        vise.ui.draw_rect(ox, oy, rw, rh, 0.025, 0.055, 0.095, 0.96, 14.0)
+    else
+        vise.ui.draw_rect(ox, oy, rw, rh, 0.035, 0.043, 0.062, 0.96, 14.0)
+    end
+    -- Multi-band horizon atmosphere mist (red-tinted on oncoming hazard, teal on water)
     local mr, mg, mb = 0.24, 0.42, 0.88
-    if B.get_ui_status_id() == "oncoming" then mr, mg, mb = 0.94, 0.27, 0.27 end
+    if is_boat then mr, mg, mb = 0.14, 0.56, 0.78
+    elseif B.get_ui_status_id() == "oncoming" then mr, mg, mb = 0.94, 0.27, 0.27 end
     vise.ui.draw_rect(ox, oy, rw, 16.0, mr, mg, mb, 0.10, 14.0)
     vise.ui.draw_rect(ox, oy + 14.0, rw, 16.0, mr, mg, mb, 0.05, 0.0)
     vise.ui.draw_rect(ox, oy + 28.0, rw, 16.0, mr, mg, mb, 0.015, 0.0)
@@ -939,6 +945,18 @@ local function draw_radar_box(ox, oy, rw, rh, dt: number)
         end
     end
 
+    if is_boat then
+        -- Open-water wave bands instead of car asphalt & lane markings.
+        local s_w = -ui_scroll
+        while s_w < road_max_s do
+            if s_w >= 0.0 then
+                local wx0, wy0, wsc = proj(-10.5, s_w + EGO_PROJ_FWD)
+                local wx1, wy1 = proj(10.5, s_w + EGO_PROJ_FWD)
+                vise.ui.draw_line(wx0, wy0, wx1, wy1, 0.24, 0.62, 0.84, 0.13, 1.0 + 0.5 * wsc)
+            end
+            s_w += 10.0
+        end
+    else
     -- Build asphalt strips & lane markings around ego lane (0.0).
     local road_strips = {}
     if show_oncoming then table.insert(road_strips, -(left_same + 1) * 3.6) end
@@ -1025,6 +1043,7 @@ local function draw_radar_box(ox, oy, rw, rh, dt: number)
         local lx1, ly1 = proj(cl + nl * 1.75, cf + nf * 1.75 + EGO_PROJ_FWD)
         vise.ui.draw_line(lx0, ly0, lx1, ly1, 0.94, 0.27, 0.27, 0.90, 2.8)
     end
+    end
 
     if B.state.auto == 2 then
         -- 1. Main GPS ribbon always stays centered on the real GPS route (only shifts slightly for parking).
@@ -1037,7 +1056,12 @@ local function draw_radar_box(ox, oy, rw, rh, dt: number)
                 local k = B.clamp((s_m - 4.0) / 18.0, 0.0, 1.0)
                 shift = 1.9 * k * k * (3.0 - 2.0 * k)
             end
-            local cf, cl, nf, nl = curve_frame_at(s_m)
+            local cf, cl, nf, nl
+            if is_boat then
+                cf, cl, nf, nl = s_m, 0.0, 0.0, 1.0
+            else
+                cf, cl, nf, nl = curve_frame_at(s_m)
+            end
             if cf >= -1.0 then
                 local hw = 0.88 * (1.0 - s_m / 120.0)
                 local l_off, r_off = shift - hw, shift + hw
@@ -1211,15 +1235,15 @@ local function draw_radar_box(ox, oy, rw, rh, dt: number)
         local hl = tonumber(c[7]) or 2.4
         local draw_fwd = B.clamp(fwd + EGO_PROJ_FWD, 1.4, 62.0)
         if dir == -1 then
-            draw_car(lat, draw_fwd, hw, 0.68, 0.28, 0.28, 0.94, 0.27, 0.27, false, blk, true, false, hl, false)
+            draw_car(lat, draw_fwd, hw, 0.68, 0.28, 0.28, 0.94, 0.27, 0.27, false, blk, true, false, hl, is_boat)
         elseif lead == 1 then
             if B.get_ui_status_id() == "light" or B.get_ui_status_id() == "overtake" then
-                draw_car(lat, draw_fwd, hw, 0.47, 0.53, 0.62, 0.96, 0.62, 0.04, false, blk, false, true, hl, false)
+                draw_car(lat, draw_fwd, hw, 0.47, 0.53, 0.62, 0.96, 0.62, 0.04, false, blk, false, true, hl, is_boat)
             else
-                draw_car(lat, draw_fwd, hw, 0.47, 0.53, 0.62, 0.38, 0.65, 0.98, false, blk, false, true, hl, false)
+                draw_car(lat, draw_fwd, hw, 0.47, 0.53, 0.62, 0.38, 0.65, 0.98, false, blk, false, true, hl, is_boat)
             end
         else
-            draw_car(lat, draw_fwd, hw, 0.39, 0.44, 0.52, 1.0, 1.0, 1.0, false, blk, false, false, hl, false)
+            draw_car(lat, draw_fwd, hw, 0.39, 0.44, 0.52, 1.0, 1.0, 1.0, false, blk, false, false, hl, is_boat)
         end
     end
 
@@ -1239,8 +1263,8 @@ local function draw_radar_box(ox, oy, rw, rh, dt: number)
         end
     end
 
-    -- Draw nearby on-foot pedestrians sorted back-to-front behind/around vehicles.
-    if B.radar_fresh() and B.get_ap_radar() ~= nil and type(B.get_ap_radar().peds) == "table" then
+    -- Draw nearby on-foot pedestrians sorted back-to-front behind/around vehicles (skip on water to avoid false fauna/dock hits).
+    if not is_boat and B.radar_fresh() and B.get_ap_radar() ~= nil and type(B.get_ap_radar().peds) == "table" then
         local peds = {}
         for _, p in ipairs(B.get_ap_radar().peds) do
             if type(p) == "table" and #p >= 2 then
@@ -1395,25 +1419,31 @@ vise.ui.on_hud(function()
             draw_steering_wheel(wcx, wcy, 9.5 * s, 0.56, 0.60, 0.66, 0.90, 0.92, 0.95)
         end
 
-        -- Miniature US speed limit sign (min safe dimensions so 75% scale never clips)
+        local is_boat_hud = (B.state.kind == 3)
+        -- Miniature US speed limit sign (hidden on boats; min safe dimensions so 75% scale never clips)
         local lw, lh = math.max(34.0, 36.0 * s), math.max(38.0, 40.0 * s)
         local lx, ly = x + w - lw - 12.0 * s, y + 11.0 * s
-        vise.ui.push_clip_rect(x + 50.0 * s, y + 8.0 * s, math.max(10.0, lx - (x + 54.0 * s)), 46.0 * s)
+        vise.ui.push_clip_rect(x + 50.0 * s, y + 8.0 * s, math.max(10.0, (if is_boat_hud then (x + w - 12.0 * s) else lx) - (x + 54.0 * s)), 46.0 * s)
         local is_metric = ui_use_metric()
         local spd_disp = if is_metric then B.get_ui_last_speed_kmh() else (B.get_ui_last_speed_kmh() * 0.621371)
         vise.ui.draw_text(x + 54.0 * s, y + 14.0 * s, string.format(if is_metric then "%.0f km/h" else "%.0f mph", spd_disp), 1.0, 1.0, 1.0, 1.0)
         local mnames = { "Street (100%)", "Cruise (+25%)", "Fast (+55%)", "Race (max)" }
-        local mlbl = if engaged then (mnames[B.clamp(B.get_ap_speed_mode(), 1, 4)] or "Fast") else (if es then "En espera" else "Standby")
+        local mlbl = if is_boat_hud
+            then (if engaged then (if es then "Modo barco" else "Boat mode") else (if es then "Barco" else "Boat"))
+            elseif engaged then (mnames[B.clamp(B.get_ap_speed_mode(), 1, 4)] or "Fast")
+            else (if es then "En espera" else "Standby")
         vise.ui.draw_text(x + 54.0 * s, y + 32.0 * s, mlbl, if engaged then 0.50 else 0.56, if engaged then 0.69 else 0.60, if engaged then 1.0 else 0.65, 1.0)
         vise.ui.pop_clip_rect()
 
-        vise.ui.draw_rect(lx, ly, lw, lh, 0.96, 0.96, 0.97, 1.0, 5.0 * s)
-        vise.ui.draw_rect_outline(lx, ly, lw, lh, 0.13, 0.15, 0.18, 1.0, 5.0 * s, 1.3)
-        draw_text_centered(lx + lw * 0.5, ly + 3.0, if is_metric then "LIM" else "MAX", 0.08, 0.09, 0.12, 1.0)
-        local ltxt = if B.get_ui_last_limit_kmh() > 1.0
-            then (if is_metric then string.format("%.0f", B.get_ui_last_limit_kmh()) else string.format("%.0f", math.floor((B.get_ui_last_limit_kmh() * 0.621371) / 5.0 + 0.5) * 5.0))
-            else "--"
-        draw_text_centered(lx + lw * 0.5, ly + lh * 0.48, ltxt, 0.06, 0.08, 0.10, 1.0)
+        if not is_boat_hud then
+            vise.ui.draw_rect(lx, ly, lw, lh, 0.96, 0.96, 0.97, 1.0, 5.0 * s)
+            vise.ui.draw_rect_outline(lx, ly, lw, lh, 0.13, 0.15, 0.18, 1.0, 5.0 * s, 1.3)
+            draw_text_centered(lx + lw * 0.5, ly + 3.0, if is_metric then "LIM" else "MAX", 0.08, 0.09, 0.12, 1.0)
+            local ltxt = if B.get_ui_last_limit_kmh() > 1.0
+                then (if is_metric then string.format("%.0f", B.get_ui_last_limit_kmh()) else string.format("%.0f", math.floor((B.get_ui_last_limit_kmh() * 0.621371) / 5.0 + 0.5) * 5.0))
+                else "--"
+            draw_text_centered(lx + lw * 0.5, ly + lh * 0.48, ltxt, 0.06, 0.08, 0.10, 1.0)
+        end
 
         -- Next-turn HUD strip (when fsd:gps active & engaged)
         local rbox_y = y + 58.0 * s
@@ -1451,7 +1481,8 @@ vise.ui.on_hud(function()
 
         local rr, rg, rb = state_rgb(B.get_ui_status_id())
         local st_txt = if es then "En espera" else "Standby"
-        if B.get_ui_status_id() == "cruise" then st_txt = if es then "Siguiendo GPS" else "Following GPS"
+        if B.get_ui_status_id() == "cruise" then
+            st_txt = if is_boat_hud then (if es then "Navegando al marcador" else "Heading to waypoint") else (if es then "Siguiendo GPS" else "Following GPS")
         elseif B.get_ui_status_id() == "overtake" then st_txt = if es then "Adelantando" else "Overtaking"
         elseif B.get_ui_status_id() == "hold" then st_txt = if es then "Carril libre" else "Holding lane"
         elseif B.get_ui_status_id() == "light" then st_txt = if es then "Detenido" else "Holding at light"
@@ -1534,7 +1565,7 @@ vise.ui.on_hud(function()
     draw_circle_filled(px + 32, py + 30, 17.0, 0.24, 0.42, 0.88, 0.22)
     draw_circle_outline(px + 32, py + 30, 17.0, 0.38, 0.65, 0.98, 0.52, 1.0, 24)
     draw_coil_spiral(px + 32, py + 30, 19.0)
-    vise.ui.draw_text(px + 58, py + 13, "Coil FSD  v1.1.0", 1.0, 1.0, 1.0, 1.0)
+    vise.ui.draw_text(px + 58, py + 13, "Coil FSD  v1.1.1", 1.0, 1.0, 1.0, 1.0)
     vise.ui.draw_text(px + 58, py + 32, "Full Self-Driving · VISE", 0.55, 0.59, 0.65, 1.0)
 
     local close_txt = vk_label(B.cfg.menu_vk)
@@ -1614,31 +1645,40 @@ vise.ui.on_hud(function()
         if toggle_row(1, if es then "Activar FSD" else "Enable FSD", if es then "GPS, radar, coches, motos y barcos" else "GPS, radar, cars, bikes & boats", B.cfg.on) then
             ui_sel = 1; ui_activate_row(1, 1, 0)
         end
-        -- Mode pills (row 2)
-        local mpw = (pw - 32 - 12) / 4.0
-        local mnames = { "Street", "Cruise", "Fast", "Race" }
-        focus_ring(px + 14, ry - 2, pw - 28, 34, 11.0, ui_sel == 2)
-        for m = 1, 4 do
-            if btn(px + 16 + (m - 1) * (mpw + 4), ry, mpw, 30, mnames[m], B.get_ap_speed_mode() == m) then
-                ui_sel = 2; B.cfg.default_mode = m; B.set_ap_speed_mode(m)
-                if B.state.auto == 2 then B.set_ap_pace_changed(true) end
-                B.save_cfg()
+        -- Mode pills (row 2; hidden on boats since street limits/lights don't apply)
+        if B.state.kind == 3 then
+            vise.ui.draw_rect(px + 16, ry, pw - 32, 30, 0.14, 0.56, 0.78, 0.20, 9.0)
+            vise.ui.draw_rect_outline(px + 16, ry, pw - 32, 30, 0.24, 0.68, 0.90, 0.55, 9.0, 1.0)
+            draw_text_centered(px + pw * 0.5, ry + 8, if es then "Modo barco · Sin modos de calle" else "Boat mode · Water navigation", 0.85, 0.94, 1.0, 1.0)
+            ry += 35
+            vise.ui.draw_text(px + 20, ry, if es then "Los límites y semáforos de calle no aplican en agua." else "Road speed limits and traffic lights do not apply on water.", 0.56, 0.62, 0.72, 1.0)
+            ry += 20
+        else
+            local mpw = (pw - 32 - 12) / 4.0
+            local mnames = { "Street", "Cruise", "Fast", "Race" }
+            focus_ring(px + 14, ry - 2, pw - 28, 34, 11.0, ui_sel == 2)
+            for m = 1, 4 do
+                if btn(px + 16 + (m - 1) * (mpw + 4), ry, mpw, 30, mnames[m], B.get_ap_speed_mode() == m) then
+                    ui_sel = 2; B.cfg.default_mode = m; B.set_ap_speed_mode(m)
+                    if B.state.auto == 2 then B.set_ap_pace_changed(true) end
+                    B.save_cfg()
+                end
             end
+            ry += 35
+            local mdescs = if es then {
+                "Street: 100% del límite · respeta semáforos",
+                "Cruise: +25% sobre límite · respeta semáforos",
+                "Fast: +55% sobre límite · ignora semáforos",
+                "Race: sin límite · ignora semáforos",
+            } else {
+                "Street: 100% road limit · obeys lights",
+                "Cruise: +25% over limit · obeys lights",
+                "Fast: +55% over limit · ignores red lights",
+                "Race: no limit · ignores red lights",
+            }
+            vise.ui.draw_text(px + 20, ry, mdescs[B.clamp(B.get_ap_speed_mode(), 1, 4)], 0.56, 0.62, 0.72, 1.0)
+            ry += 20
         end
-        ry += 35
-        local mdescs = if es then {
-            "Street: 100% del límite · respeta semáforos",
-            "Cruise: +25% sobre límite · respeta semáforos",
-            "Fast: +55% sobre límite · ignora semáforos",
-            "Race: sin límite · ignora semáforos",
-        } else {
-            "Street: 100% road limit · obeys lights",
-            "Cruise: +25% over limit · obeys lights",
-            "Fast: +55% over limit · ignores red lights",
-            "Race: no limit · ignores red lights",
-        }
-        vise.ui.draw_text(px + 20, ry, mdescs[B.clamp(B.get_ap_speed_mode(), 1, 4)], 0.56, 0.62, 0.72, 1.0)
-        ry += 20
         if toggle_row(3, if es then "Adelantamiento inteligente" else "Smart overtaking", if es then "Carril contrario en Race bajo radar" else "Race oncoming lane guard (radar)", B.cfg.overtake) then
             ui_sel = 3; ui_activate_row(1, 3, 0)
         end
