@@ -47,10 +47,18 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          cat > release_notes.md <<EOF
+          ### Install
+          1. Download **\`CoilFSD-${TAG}.zip\`** below.
+          2. Extract it directly into your VISE/LARP **\`bin\`** folder (\`plugins/fsd-radar.asi\`, \`scripts/fsd.luau\`, \`scripts/lib/fsd_ui.luau\`).
+
+          ### What's New
+          - **See [README.md](https://github.com/sephirods/coil-fsd#readme)** for full features, controls, and credits.
+          EOF
           gh release create "$TAG" \
             "CoilFSD-${TAG}.zip" \
             "dist/plugins/fsd-radar.asi" \
             "dist/scripts/fsd.luau" \
             "dist/scripts/lib/fsd_ui.luau" \
             --title "Coil FSD $TAG" \
-            --notes "Coil FSD $TAG for GTA VI 1.0.2.1 (VISE / LARP). Extract CoilFSD-${TAG}.zip into your VISE/LARP bin folder (places plugins/fsd-radar.asi, scripts/fsd.luau, and scripts/lib/fsd_ui.luau). What's new in v1.1.0: Tesla-style on-foot pedestrian radar (read-only ped pool 0x0ABB6918, amber highlight when stepping into your lane), real vehicle length/width silhouettes (cars, SUVs/pickups, box trucks/buses, motorcycles, and boats/jet skis), cleaner U-turn road clamping, smoother low-speed queue stops (removed brake/throttle tug-of-war), and increased moving-traffic clearance (8 m / 18 m). See README.md for controls and credits."
+            --notes-file release_notes.md
