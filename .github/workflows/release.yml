@@ -43,22 +43,31 @@ jobs:
           echo "TAG=$TAG" >> "$GITHUB_ENV"
           (cd dist && zip -r "../CoilFSD-${TAG}.zip" .)
 
-      - name: Publish GitHub Release
+      - name: Publish or Update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          cat > release_notes.md <<EOF
-          ### Install
-          1. Download **\`CoilFSD-${TAG}.zip\`** below.
-          2. Extract it directly into your VISE/LARP **\`bin\`** folder (\`plugins/fsd-radar.asi\`, \`scripts/fsd.luau\`, \`scripts/lib/fsd_ui.luau\`).
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              "CoilFSD-${TAG}.zip" \
+              "dist/plugins/fsd-radar.asi" \
+              "dist/scripts/fsd.luau" \
+              "dist/scripts/lib/fsd_ui.luau" \
+              --clobber
+          else
+            cat > release_notes.md <<EOF
+            ### Install
+            1. Download **\`CoilFSD-${TAG}.zip\`** below.
+            2. Extract it directly into your VISE/LARP **\`bin\`** folder (\`plugins/fsd-radar.asi\`, \`scripts/fsd.luau\`, \`scripts/lib/fsd_ui.luau\`).
 
-          ### What's New
-          - **See [README.md](https://github.com/sephirods/coil-fsd#readme)** for full features, controls, and credits.
-          EOF
-          gh release create "$TAG" \
-            "CoilFSD-${TAG}.zip" \
-            "dist/plugins/fsd-radar.asi" \
-            "dist/scripts/fsd.luau" \
-            "dist/scripts/lib/fsd_ui.luau" \
-            --title "Coil FSD $TAG" \
-            --notes-file release_notes.md
+            ### What's New
+            - **See [README.md](https://github.com/sephirods/coil-fsd#readme)** for full features, controls, and credits.
+            EOF
+            gh release create "$TAG" \
+              "CoilFSD-${TAG}.zip" \
+              "dist/plugins/fsd-radar.asi" \
+              "dist/scripts/fsd.luau" \
+              "dist/scripts/lib/fsd_ui.luau" \
+              --title "Coil FSD $TAG" \
+              --notes-file release_notes.md
+          fi

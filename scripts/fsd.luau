@@ -1274,6 +1274,9 @@ local function stop_overtake(me: string?, veh: string?, reason: string?)
     st_rst.race_onc_on = false
     st_rst.race_onc_clear_at_ms = 0.0
     st_rst.race_onc_flip_at_ms = 0.0
+    st_rst.wander_hold = false
+    st_rst.wander_stop_since_ms = -1.0
+    st_rst.wander_cd_until_ms = 0.0
     st_rst.vis_ov_armed_until_ms = 0.0
     st_rst.vis_ov_hold_until_ms = 0.0
     st_rst.vis_ov_max_until_ms = 0.0
@@ -2195,6 +2198,9 @@ local function reset_ap_state()
     st_rst.race_onc_on = false
     st_rst.race_onc_clear_at_ms = 0.0
     st_rst.race_onc_flip_at_ms = 0.0
+    st_rst.wander_hold = false
+    st_rst.wander_stop_since_ms = -1.0
+    st_rst.wander_cd_until_ms = 0.0
     st_rst.vis_ov_armed_until_ms = 0.0
     st_rst.vis_ov_hold_until_ms = 0.0
     st_rst.vis_ov_max_until_ms = 0.0
@@ -2329,11 +2335,38 @@ local function give_drive_task(me: string, veh: string, dest_x: number, dest_y: 
     if use_gps then
         local style_num = AP_GPS_STYLES[mode] or CRUISE_STYLE
         local full_style = bit32.bor(style_num, K_GPS_ROUTE)
+        local ok_sp, cur_sp_r = try_call("ENTITY::GET_ENTITY_SPEED", "h->f32", veh)
+        local cur_spd = if ok_sp and is_finite(cur_sp_r) then cur_sp_r else 0.0
+        local st_g: any = state
+        -- Never launch _TASK_VEHICLE_AUTOPILOT_TO_COORD while stopped/slow (< 6.0 m/s): start in WANDER
+        -- so GTA VI's internal unstuck warp cannot fire before the car accelerates to ~22 km/h.
+        if cur_spd < 0.28 then
+            try_call("VEHICLE::_SET_AUTOPILOT_ACTIVE", "h,b->", veh, false)
+            try_call("TASK::_REQUEST_AUTOPILOT_DRIVE_FLAG", "h,b->", veh, no_limit)
+            local ok_w = try_call("TASK::TASK_VEHICLE_DRIVE_WANDER", "h,h,f32,i32,b->", me, veh, pace, full_style, true)
+            if ok_w then
+                try_call("TASK::SET_DRIVE_TASK_DRIVING_STYLE", "h,i32->", me, full_style)
+                try_call("TASK::SET_DRIVE_TASK_CRUISE_SPEED", "h,f32->", me, pace)
+                rt.ap_last_cruise_pace = pace
+                rt.ap_cruise_sync_at_ms = now_ms + 2000.0
+                ap_using_gps = true
+                st_g.wander_hold = true
+                st_g.wander_stop_since_ms = -1.0
+                st_g.race_onc_on = false
+                vise.log(string.format(
+                    "fsd: startup_wander -> (%.1f, %.1f, %.1f) src=%s mode=%s spd=%.1fkmh flags=0x%X",
+                    dest_x, dest_y, dest_z, dest_src or "reissue", AP_MODE_NAMES[mode], cur_spd * 3.6, full_style
+                ))
+                return true
+            end
+        end
         local ok_at = issue_autopilot_to_coord(veh, dest_x, dest_y, dest_z, pace, style_num, no_limit)
         if ok_at then
             rt.ap_last_cruise_pace = pace
             rt.ap_cruise_sync_at_ms = now_ms + 2000.0
             ap_using_gps = true
+            st_g.wander_hold = false
+            st_g.wander_stop_since_ms = -1.0
             vise.log(string.format(
                 "fsd: autopilot_cruise -> (%.1f, %.1f, %.1f) src=%s mode=%s pace=%.1f style=0x%016X aggr=%.2f",
                 dest_x,
@@ -3191,14 +3224,63 @@ local function update_visual_overtake(_veh: string, _wheel_speed: number)
     end
 end
 
+    -- Hybrid anti-warp stop hold: switch COORD -> WANDER when stopped (>= 1.0 s < 0.4 m/s, 2.5 s cooldown) to prevent
+    -- GTA VI's internal _TASK_VEHICLE_AUTOPILOT_TO_COORD unstuck warp, then switch back once clearly moving (>= 6.0 m/s).
+    local st_wh: any = state
+    if state.auto == 2 and not ap_parking and ap_using_gps and on and state.kind ~= 3 then
+        if not st_wh.wander_hold then
+            if speed < 0.03 and now_ms >= (st_wh.wander_cd_until_ms or 0.0) then
+                if (st_wh.wander_stop_since_ms or -1.0) < 0.0 then
+                    st_wh.wander_stop_since_ms = now_ms
+                elseif (now_ms - st_wh.wander_stop_since_ms) >= 1000.0 then
+                    local pace = ap_live_pace(veh, ap_speed_mode)
+                    local gps_flags = bit32.bor(AP_GPS_STYLES[ap_speed_mode] or CRUISE_STYLE, K_GPS_ROUTE)
+                    try_call("VEHICLE::_SET_AUTOPILOT_ACTIVE", "h,b->", veh, false)
+                    try_call("TASK::_REQUEST_AUTOPILOT_DRIVE_FLAG", "h,b->", veh, AP_MODE_NO_LIMIT[ap_speed_mode])
+                    try_call("TASK::TASK_VEHICLE_DRIVE_WANDER", "h,h,f32,i32,b->", me, veh, pace, gps_flags, true)
+                    try_call("TASK::SET_DRIVE_TASK_DRIVING_STYLE", "h,i32->", me, gps_flags)
+                    try_call("TASK::SET_DRIVE_TASK_CRUISE_SPEED", "h,f32->", me, pace)
+                    st_wh.wander_hold = true
+                    st_wh.race_onc_on = false
+                    st_wh.wander_stop_since_ms = -1.0
+                    vise.log(string.format("fsd: stop hold -> WANDER (mode=%s)", AP_MODE_NAMES[ap_speed_mode] or "?"))
+                end
+            else
+                st_wh.wander_stop_since_ms = -1.0
+            end
+        elseif speed >= 0.28 and ap_dest_x ~= nil and ap_dest_y ~= nil and ap_dest_z ~= nil then
+            -- Confirm forward motion (not reversing) before handing back to AUTOPILOT_TO_COORD.
+            local ok_fv, fvx, fvy, fvz = try_call("ENTITY::GET_ENTITY_SPEED_VECTOR", "h,b->v3", veh, false)
+            local ok_ff, ffx, ffy, ffz = try_call("ENTITY::GET_ENTITY_FORWARD_VECTOR", "h->v3", veh)
+            local fwd_v = if ok_fv and ok_ff and is_finite(fvx) and is_finite(ffx)
+                then (fvx * ffx + fvy * ffy + fvz * ffz)
+                else speed
+            if fwd_v >= 0.28 then
+                local pace = ap_live_pace(veh, ap_speed_mode)
+                issue_autopilot_to_coord(veh, ap_dest_x, ap_dest_y, ap_dest_z, pace, AP_GPS_STYLES[ap_speed_mode] or CRUISE_STYLE, AP_MODE_NO_LIMIT[ap_speed_mode])
+                rt.ap_last_cruise_pace = pace
+                rt.ap_cruise_sync_at_ms = now_ms + 2000.0
+                st_wh.wander_hold = false
+                st_wh.wander_stop_since_ms = -1.0
+                st_wh.wander_cd_until_ms = now_ms + 2500.0
+                vise.log(string.format("fsd: rolling -> AUTOPILOT_TO_COORD (spd=%.1fkmh)", fwd_v * 3.6))
+            end
+        end
+    else
+        st_wh.wander_hold = false
+        st_wh.wander_stop_since_ms = -1.0
+    end
+
     -- Native vehicle autopilot handles lane changes; cfg.overtake toggles radar-guarded oncoming permission (0x200) in Race.
     if state.auto == 2 and not ap_parking and on and state.kind ~= 3 then
         local pushing_corner = update_corner_push(me, veh, speed)
         if not pushing_corner then
-            if cfg.overtake then
-                update_race_oncoming_guard(veh, speed)
-            elseif (state :: any).race_onc_on == true then
-                update_race_oncoming_guard(veh, speed) -- safely clears 0x200 if toggled off mid-cruise
+            if st_wh.wander_hold ~= true then
+                if cfg.overtake then
+                    update_race_oncoming_guard(veh, speed)
+                elseif st_wh.race_onc_on == true then
+                    update_race_oncoming_guard(veh, speed) -- safely clears 0x200 if toggled off mid-cruise
+                end
             end
             update_visual_overtake(veh, speed)
         end
@@ -3241,6 +3323,7 @@ end
         end
         -- Sync vehicle autopilot pace only on meaningful road-limit shifts (>= 3 m/s, 2 s cooldown).
         if ap_using_gps and not ap_slow_zone and not ap_overtake_took_task and ((state :: any).race_onc_on ~= true)
+            and ((state :: any).wander_hold ~= true)
             and now_ms >= rt.ap_cruise_sync_at_ms
             and ap_dest_x ~= nil and ap_dest_y ~= nil and ap_dest_z ~= nil then
             rt.ap_cruise_sync_at_ms = now_ms + 2000.0

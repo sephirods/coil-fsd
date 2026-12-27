@@ -701,7 +701,34 @@ local function draw_text_centered(cx, y, txt: string, r, g, b, a)
     vise.ui.draw_text(cx - w * 0.5, y, txt, r, g, b, a)
 end
 
+local ui_metric_cached = true
+local ui_metric_next_ms = 0.0
+local function ui_use_metric(): boolean
+    local now = B.get_now_ms()
+    if now >= ui_metric_next_ms then
+        ui_metric_next_ms = now + 2000.0
+        if vise.native.available() then
+            local ok, res = pcall(vise.native.call, "MISC::SHOULD_USE_METRIC_MEASUREMENTS", "->b")
+            if ok and type(res) == "boolean" then
+                ui_metric_cached = res
+            end
+        end
+    end
+    return ui_metric_cached
+end
+
 local function fmt_dist_m(d: number): string
+    if not ui_use_metric() then
+        local mi = d / 1609.344
+        if mi >= 0.1 then
+            return string.format("%.1f mi", mi)
+        end
+        local ft = math.max(0.0, d * 3.28084)
+        if ft > 100.0 then
+            return string.format("%.0f ft", math.floor(ft / 10.0 + 0.5) * 10.0)
+        end
+        return string.format("%.0f ft", ft)
+    end
     if d >= 1000.0 then
         return string.format("%.1f km", d / 1000.0)
     elseif d > 30.0 then
@@ -1284,7 +1311,9 @@ local function draw_radar_box(ox, oy, rw, rh, dt: number)
         draw_circle_filled(ox + rw - 12, oy + 11, 4.0, 1.0, 1.0, 1.0, 0.14)
     end
 
-    local gtxt = if B.get_ui_last_gap_m() < 900.0 then string.format("%.0f m", B.get_ui_last_gap_m()) else "--"
+    local gtxt = if B.get_ui_last_gap_m() < 900.0
+        then (if ui_use_metric() then string.format("%.0f m", B.get_ui_last_gap_m()) else string.format("%.0f ft", B.get_ui_last_gap_m() * 3.28084))
+        else "--"
     local gw, gh = vise.ui.measure_text(gtxt)
     local gx1, gy1 = ox + rw - 7, oy + rh - 6
     local gx0, gy0 = gx1 - (if B.is_finite(gw) and gw > 0 then gw else 24) - 10, gy1 - (if B.is_finite(gh) and gh > 0 then gh else 14) - 4
@@ -1370,7 +1399,9 @@ vise.ui.on_hud(function()
         local lw, lh = math.max(34.0, 36.0 * s), math.max(38.0, 40.0 * s)
         local lx, ly = x + w - lw - 12.0 * s, y + 11.0 * s
         vise.ui.push_clip_rect(x + 50.0 * s, y + 8.0 * s, math.max(10.0, lx - (x + 54.0 * s)), 46.0 * s)
-        vise.ui.draw_text(x + 54.0 * s, y + 14.0 * s, string.format("%.0f km/h", B.get_ui_last_speed_kmh()), 1.0, 1.0, 1.0, 1.0)
+        local is_metric = ui_use_metric()
+        local spd_disp = if is_metric then B.get_ui_last_speed_kmh() else (B.get_ui_last_speed_kmh() * 0.621371)
+        vise.ui.draw_text(x + 54.0 * s, y + 14.0 * s, string.format(if is_metric then "%.0f km/h" else "%.0f mph", spd_disp), 1.0, 1.0, 1.0, 1.0)
         local mnames = { "Street (100%)", "Cruise (+25%)", "Fast (+55%)", "Race (max)" }
         local mlbl = if engaged then (mnames[B.clamp(B.get_ap_speed_mode(), 1, 4)] or "Fast") else (if es then "En espera" else "Standby")
         vise.ui.draw_text(x + 54.0 * s, y + 32.0 * s, mlbl, if engaged then 0.50 else 0.56, if engaged then 0.69 else 0.60, if engaged then 1.0 else 0.65, 1.0)
@@ -1378,8 +1409,10 @@ vise.ui.on_hud(function()
 
         vise.ui.draw_rect(lx, ly, lw, lh, 0.96, 0.96, 0.97, 1.0, 5.0 * s)
         vise.ui.draw_rect_outline(lx, ly, lw, lh, 0.13, 0.15, 0.18, 1.0, 5.0 * s, 1.3)
-        draw_text_centered(lx + lw * 0.5, ly + 3.0, "LIM", 0.08, 0.09, 0.12, 1.0)
-        local ltxt = if B.get_ui_last_limit_kmh() > 1.0 then string.format("%.0f", B.get_ui_last_limit_kmh()) else "--"
+        draw_text_centered(lx + lw * 0.5, ly + 3.0, if is_metric then "LIM" else "MAX", 0.08, 0.09, 0.12, 1.0)
+        local ltxt = if B.get_ui_last_limit_kmh() > 1.0
+            then (if is_metric then string.format("%.0f", B.get_ui_last_limit_kmh()) else string.format("%.0f", math.floor((B.get_ui_last_limit_kmh() * 0.621371) / 5.0 + 0.5) * 5.0))
+            else "--"
         draw_text_centered(lx + lw * 0.5, ly + lh * 0.48, ltxt, 0.06, 0.08, 0.10, 1.0)
 
         -- Next-turn HUD strip (when fsd:gps active & engaged)
