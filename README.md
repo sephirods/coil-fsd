@@ -39,7 +39,7 @@ Drive across Vice City without touching the wheel. **Coil FSD** is a standalone 
   - **Cruise** — drives 25% above the speed limit and stops at red lights.
   - **Fast** — drives 55% above the speed limit and runs red lights when clear.
   - **Race** — no speed cap, aggressive passing, runs red lights when clear.
-- **Smart overtaking:** uses the game's smooth vehicle autopilot for natural lane changes (keeping first-person hands properly on the wheel). In **Race** mode, the `Smart overtaking` toggle enables oncoming-lane passing only when the radar confirms oncoming traffic and blind spots are clear — shifting the GPS ribbon to amber with a directional arrow on the mini-display.
+- **Smart overtaking:** uses the game's smooth vehicle autopilot for natural lane changes. In **Race** mode, the `Smart overtaking` toggle enables oncoming-lane passing only when the radar confirms oncoming traffic and blind spots are clear — shifting the GPS ribbon to amber with a directional arrow on the mini-display.
 - **Live FSD mini-display:** shows your speed, road speed limit, upcoming turn arrow and distance, curved road lanes matched to the real street, nearby traffic (with brake lights, oncoming headlights, and blind-spot alerts), and remaining trip distance.
 - **Instant takeover:** press gas or brake anytime and you immediately have the wheel back.
 - **Built-in settings menu (`F1`):** customize everything in-game with keyboard, controller, or mouse — in **English** or **Español**.
@@ -101,7 +101,7 @@ Every key and controller button can be remapped inside **`F1 → Controls`**.
   - `fsd:gps` (10 Hz): direct read-only GPS manager reader (`Slot 0` waypoint / `Slot 1` mission, skips `RydeMe` Slot 2 and race through-points), ordered local curve ahead, local sharp-bend detector, remaining arc-length, and native turn-by-turn instructions.
   - `fsd:roads` (10 Hz, queried ~4 Hz): current road lane count (`PATH::GET_NTH_CLOSEST_VEHICLE_NODE_ID_WITH_HEADING`) stabilized over 6 consecutive readings.
   - `fsd:mouse` (~30 Hz while panel open): Win32 cursor & click bridge restricted to the foreground game window.
-- **`scripts/fsd.luau`** — Driving state machine built on `TASK::_TASK_VEHICLE_AUTOPILOT_TO_COORD` + `K_GPS_ROUTE` (keeps first-person hands on the steering wheel), radar-guarded `0x200` oncoming-lane toggle in Race mode, automatic visual overtake detection, traffic-light/rear reverse guards, parking, FSD-only anti-drift, and automatic blinkers.
+- **`scripts/fsd.luau`** — Driving state machine built on `TASK::_TASK_VEHICLE_AUTOPILOT_TO_COORD` + `K_GPS_ROUTE`, radar-guarded `0x200` oncoming-lane toggle in Race mode, automatic visual overtake detection, traffic-light/rear reverse guards, parking, FSD-only anti-drift, and automatic blinkers.
 - **`scripts/lib/fsd_ui.luau`** — Separate UI module rendered through VISE's DX12 ImGui overlay (`vise.ui.on_hud`), keeping both scripts well under VISE's 256 KB watcher limit and Luau's 200-local register limit. Optional minimap-only dots use GTA VI's native person-dot blip style (`0x811F9939`) with 8-byte `REMOVE_BLIP` cleanup.
 
 ### Build from Source
