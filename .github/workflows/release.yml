@@ -55,14 +55,14 @@ jobs:
               "dist/scripts/lib/fsd_ui.luau" \
               --clobber
           else
-            cat > release_notes.md <<EOF
-            ### Install
-            1. Download **\`CoilFSD-${TAG}.zip\`** below.
-            2. Extract it directly into your VISE/LARP **\`bin\`** folder (\`plugins/fsd-radar.asi\`, \`scripts/fsd.luau\`, \`scripts/lib/fsd_ui.luau\`).
-
-            ### What's New
-            - **See [README.md](https://github.com/sephirods/coil-fsd#readme)** for full features, controls, and credits.
-            EOF
+            printf '%s\n' \
+              "### Install" \
+              "1. Download **\`CoilFSD-${TAG}.zip\`** below." \
+              "2. Extract it directly into your VISE/LARP **\`bin\`** folder (\`plugins/fsd-radar.asi\`, \`scripts/fsd.luau\`, \`scripts/lib/fsd_ui.luau\`)." \
+              "" \
+              "### What's New" \
+              "- **See [README.md](https://github.com/sephirods/coil-fsd#readme)** for full features, controls, and credits." \
+              > release_notes.md
             gh release create "$TAG" \
               "CoilFSD-${TAG}.zip" \
               "dist/plugins/fsd-radar.asi" \
