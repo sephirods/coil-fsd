@@ -6,6 +6,8 @@
 
 Drive across Vice City without touching the wheel. **Coil FSD** is a standalone Full Self-Driving mod for **Grand Theft Auto VI (`1.0.2.1` + VISE / LARP)** with a clean **Tesla FSD-inspired dashboard** that shows the road, traffic, turns, and lane changes live as you ride.
 
+**Author:** `Valkans#6561` (Fluxer)
+
 ---
 
 ## Preview
