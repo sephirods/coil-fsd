@@ -1,6 +1,31 @@
+<p align="center">
+  <img src="docs/images/cover.png" alt="Coil FSD Cover" width="100%">
+</p>
+
 # Coil FSD
 
 Drive across Vice City without touching the wheel. **Coil FSD** is a standalone Full Self-Driving mod for **Grand Theft Auto VI (`1.0.2.1` + VISE / LARP)** with a clean **Tesla FSD-inspired dashboard** that shows the road, traffic, turns, and lane changes live as you ride.
+
+---
+
+## Preview
+
+<p align="center">
+  <img src="docs/images/widget_closeup.png" alt="Coil FSD Live Overtaking Preview" width="88%">
+</p>
+
+<details>
+<summary><b>More screenshots</b></summary>
+
+| Overtaking in Traffic | Curved Night Ramp |
+| :---: | :---: |
+| ![Overtaking live](docs/images/overtaking_live.png) | ![Curved ramp night](docs/images/curved_ramp_night.png) |
+
+| Highway Traffic Detection | Sunset Highway Cruise |
+| :---: | :---: |
+| ![Night highway traffic](docs/images/night_highway_traffic.png) | ![Sunset highway](docs/images/sunset_highway.jpg) |
+
+</details>
 
 ---
 
