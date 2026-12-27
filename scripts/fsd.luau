@@ -3925,6 +3925,27 @@ end
                 share = math.min(share, 0.15)
                 ap_brake_decel = math.max(ap_brake_decel, 5.0)
             end
+            -- Cross-traffic emergency braking: react to vehicles crossing ahead (4..35 m, |lat| <= 4.0 m), never beside/behind.
+            if r_spd > 8.0 and (rnum("lc", 0.0) >= 0.5 or rnum("rc", 0.0) >= 0.5) and ap_radar ~= nil and type(ap_radar.cars) == "table" then
+                local nearest_cross = 999.0
+                for _, c in ipairs(ap_radar.cars) do
+                    if type(c) == "table" and (tonumber(c[4]) or 9) == 0 then
+                        local cfwd = tonumber(c[1]) or -1.0
+                        local clat = math.abs(tonumber(c[2]) or 999.0)
+                        if cfwd >= 4.0 and cfwd <= 35.0 and clat <= 4.0 and cfwd < nearest_cross then
+                            nearest_cross = cfwd
+                        end
+                    end
+                end
+                if nearest_cross < 999.0 then
+                    local ttc_cross = math.max(nearest_cross - 2.5, 0.3) / math.max(r_spd, 1.0)
+                    if ttc_cross < 1.8 then
+                        local urg = clamp((1.85 - ttc_cross) / 1.15, 0.35, 1.0)
+                        share = math.min(share, 0.06)
+                        ap_brake_decel = math.max(ap_brake_decel, clamp(3.8 + 5.2 * urg, 3.8, 9.0))
+                    end
+                end
+            end
         end
         -- Smooth high-speed braking cap so emergency stops above ~100 km/h (especially in corners)
         -- decelerate firmly without locking the tail into a spinout.
@@ -4014,7 +4035,9 @@ end
             local push = 0.0
             if is_finite(side) and is_finite(forward) and forward >= 0.5 and side ~= 0.0 then
                 local slip = math.deg(math.atan2(math.abs(side), forward))
-                local mag = math.min(16.0 * math.abs(side), 38.0) * fade(slip, 60.0, 82.0)
+                -- Tiny 4 deg natural slip deadzone (smoothly blended to full strength by 8 deg) so corners rotate crisply without sliding out.
+                local low_slip = clamp((slip - 4.0) / 4.0, 0.0, 1.0)
+                local mag = math.min(16.0 * math.abs(side), 38.0) * low_slip * fade(slip, 60.0, 82.0)
                 push = if side > 0.0 then -mag else mag
             end
             if push ~= 0.0 then
