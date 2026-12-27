@@ -1,4 +1,4 @@
--- Coil FSD v1.0.1 — Standalone Full Self-Driving script for GTA VI 1.0.2.1 (VISE Luau)
+-- Coil FSD v1.1.0 — Standalone Full Self-Driving script for GTA VI 1.0.2.1 (VISE Luau)
 -- Pairs with plugins/fsd-radar.asi ("fsd:radar", "fsd:hud", "fsd:toast", "fsd:cmd").
 --
 -- Attribution: Driving-math helpers (clamp/fade/across_along/wet_factor/hold_power/
@@ -3384,8 +3384,8 @@ end
             local r_as = rnum("as", -1.0)
             local r_asd = rnum("asd", 0.0)
             local r_spd = rnum("spd", speed)
-            if ap_overtake_dir ~= 0 then
-                -- Mid-overtake collision safety net: only fires if an obstacle stays straight in front of our nose.
+            if ap_overtake_took_task then
+                -- Mid-overtake collision safety net (only when a scripted task took control, never visual-only UI).
                 if r_as >= 0.0 then
                     local r_closing = if r_asd >= 0.5
                         then (r_spd - r_as)
@@ -3443,42 +3443,19 @@ end
                     local urg = clamp((1.70 - ttc) / 1.10, 0.30, 1.0)
                     share = math.min(share, 0.05)
                     ap_brake_decel = math.max(ap_brake_decel, clamp(4.0 + 5.5 * urg, 4.0, 9.5))
-                elseif r_asd >= 0.5 and r_ag_est <= 6.0 and r_closing > 0.3 then
+                elseif r_asd >= 0.5 and r_ag_est <= 8.0 and r_closing > 0.3 and r_spd >= 2.0 then
                     -- Real bumper tail-gap guard (works identically behind a bike, sedan, or 14 m semi trailer).
                     share = math.min(share, 0.08)
                     ap_brake_decel = math.max(ap_brake_decel, clamp(2.8 + r_closing * 1.6, 2.8, 8.0))
-                elseif r_asd >= 0.5 and r_as >= 1.2 and r_ag_est < 14.0 and r_spd > 5.0 and r_spd >= (r_as - 1.2) then
-                    -- Keep a comfortable ~14 m real cushion behind moving traffic.
-                    local open_t = clamp((r_ag_est - 5.5) / 8.5, 0.18, 0.75)
+                elseif r_asd >= 0.5 and r_as >= 1.2 and r_ag_est < 18.0 and r_spd > 5.0 and r_spd >= (r_as - 1.2) then
+                    -- Keep a comfortable ~18 m real cushion behind moving traffic.
+                    local open_t = clamp((r_ag_est - 7.0) / 11.0, 0.18, 0.75)
                     share = math.min(share, open_t)
-                    if r_ag_est < 10.0 and r_spd >= (r_as - 0.3) then
+                    if r_ag_est < 12.0 and r_spd >= (r_as - 0.3) then
                         ap_brake_decel = math.max(ap_brake_decel, 2.2)
                     end
                 end
-                -- Independent stopped-queue kinematic stop: runs even when emergency or tail-gap guards fire
-                -- so speeds between 0.3..1.5 m/s inside 6.0 m never skip SET_VEHICLE_FORWARD_SPEED and creep.
-                if r_asd >= 0.5 and r_as < 1.2 and r_ag_est < 22.0 then
-                    local stop_gap = 4.0
-                    local rem = r_ag_est - stop_gap
-                    if rem <= 0.0 then
-                        share = 0.0
-                        local next_s = if speed <= 0.35 then 0.0 else math.max(0.0, speed - 9.0 * dt)
-                        try_call("VEHICLE::SET_VEHICLE_FORWARD_SPEED", "h,f32,b->", veh, next_s, false)
-                        if speed > 0.5 then
-                            ap_brake_decel = math.max(ap_brake_decel, 8.0)
-                        end
-                    else
-                        local v_max = math.sqrt(2.0 * 3.8 * rem)
-                        share = math.min(share, clamp(rem / 12.0, 0.02, 1.0))
-                        if speed > v_max then
-                            local next_s = math.max(v_max, speed - 9.0 * dt)
-                            try_call("VEHICLE::SET_VEHICLE_FORWARD_SPEED", "h,f32,b->", veh, next_s, false)
-                            if speed > v_max + 0.5 then
-                                ap_brake_decel = math.max(ap_brake_decel, clamp((speed - v_max) * 1.6, 2.0, 9.0))
-                            end
-                        end
-                    end
-                end
+                -- Native vehicle autopilot handles low-speed queue stops cleanly without brake/throttle tug-of-war.
             elseif r_ag < 9.0 and r_spd > 8.0 then
                 -- Brand-new obstacle suddenly appearing right in front (< 9 m real gap).
                 share = math.min(share, 0.15)
@@ -3653,7 +3630,7 @@ end
 end
 
 -- ---- lifecycle & Coil FSD event-bus bridge ----------------------------------------------------------------
-vise.log("fsd: Coil FSD v1.0.1 loaded (F1 panel | LB+D-Pad L/R or Numpad 1 | W/S or LT/RT to cancel)")
+vise.log("fsd: Coil FSD v1.1.0 loaded (F1 panel | LB+D-Pad L/R or Numpad 1 | W/S or LT/RT to cancel)")
 
 local function cycle_autodrive(dir: number)
     if not cfg.on then

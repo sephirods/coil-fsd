@@ -901,19 +901,34 @@ local function draw_radar_box(ox, oy, rw, rh, dt: number)
         end
     end
 
+    -- Find safe arc-length cutoff before a U-turn folds back behind ego or turns past ~98 deg.
+    -- Note: in curve_frame_at, nl = df/mag (forward tangent component), nf = -dl/mag.
+    local road_max_s = 60.0
+    for s_chk = 8.0, 60.0, 2.0 do
+        local cf_c, _, _, nl_c = curve_frame_at(s_chk)
+        if cf_c < 0.0 or nl_c < -0.15 then
+            road_max_s = math.max(8.0, s_chk - 2.0)
+            break
+        end
+    end
+
     -- Build asphalt strips & lane markings around ego lane (0.0).
     local road_strips = {}
     if show_oncoming then table.insert(road_strips, -(left_same + 1) * 3.6) end
     for i = left_same, 1, -1 do table.insert(road_strips, -i * 3.6) end
     table.insert(road_strips, 0.0)
     for i = 1, right_same do table.insert(road_strips, i * 3.6) end
-    for s_m = 56.0, 0.0, -4.0 do
+    for s_m = math.min(56.0, road_max_s - 2.0), 0.0, -4.0 do
+        local s_next = math.min(s_m + 4.0, road_max_s)
         local cf0, cl0, nf0, nl0 = curve_frame_at(s_m)
-        local cf1, cl1, nf1, nl1 = curve_frame_at(s_m + 4.0)
-        if cf0 >= -1.0 and cf1 >= -1.0 then
+        local cf1, cl1, nf1, nl1 = curve_frame_at(s_next)
+        if cf0 >= -1.0 and cf1 >= -1.0 and s_next > s_m + 0.1 then
+            local k0 = 1.0 - 0.35 * B.clamp((math.abs(nf0) - 0.55) / 0.45, 0.0, 1.0)
+            local k1 = 1.0 - 0.35 * B.clamp((math.abs(nf1) - 0.55) / 0.45, 0.0, 1.0)
             for _, off_l in ipairs(road_strips) do
-                local x0, y0, sc0 = proj(cl0 + nl0 * off_l, cf0 + nf0 * off_l + EGO_PROJ_FWD)
-                local x1, y1, sc1 = proj(cl1 + nl1 * off_l, cf1 + nf1 * off_l + EGO_PROJ_FWD)
+                local o0, o1 = off_l * k0, off_l * k1
+                local x0, y0, sc0 = proj(cl0 + nl0 * o0, cf0 + nf0 * o0 + EGO_PROJ_FWD)
+                local x1, y1, sc1 = proj(cl1 + nl1 * o1, cf1 + nf1 * o1 + EGO_PROJ_FWD)
                 local sw = math.max(4.0, (3.8 / 3.6) * (rw * 0.17) * ((sc0 + sc1) * 0.5) * 1.18)
                 vise.ui.draw_line(x0, y0, x1, y1, 0.09, 0.11, 0.15, 0.44, sw)
             end
@@ -942,10 +957,11 @@ local function draw_radar_box(ox, oy, rw, rh, dt: number)
             local cr, cg, cb, ca = 1.0, 1.0, 1.0, 0.26
             if ld.kind == "amber_solid" then cr, cg, cb, ca = 0.96, 0.62, 0.04, 0.55 end
             local px0, py0 = nil, nil
-            for s_m = 0.0, 60.0, 3.0 do
+            for s_m = 0.0, road_max_s, 3.0 do
                 local cf, cl, nf, nl = curve_frame_at(s_m)
                 if cf >= -1.0 then
-                    local x, y, sc = proj(cl + nl * lat, cf + nf * lat + EGO_PROJ_FWD)
+                    local kl = 1.0 - 0.35 * B.clamp((math.abs(nf) - 0.55) / 0.45, 0.0, 1.0)
+                    local x, y, sc = proj(cl + nl * (lat * kl), cf + nf * (lat * kl) + EGO_PROJ_FWD)
                     if px0 ~= nil then
                         vise.ui.draw_line(px0, py0, x, y, cr, cg, cb, ca, 1.0 + 0.7 * sc)
                     end
@@ -958,14 +974,16 @@ local function draw_radar_box(ox, oy, rw, rh, dt: number)
             local cr, cg, cb, ca = 1.0, 1.0, 1.0, 0.24
             if ld.kind == "amber_dash" then cr, cg, cb, ca = 0.96, 0.62, 0.04, 0.42 end
             local s_d = -ui_scroll
-            while s_d < 60.0 do
-                local d0, d1 = math.max(0.0, s_d), math.min(60.0, s_d + 5.2)
+            while s_d < road_max_s do
+                local d0, d1 = math.max(0.0, s_d), math.min(road_max_s, s_d + 5.2)
                 if d1 > d0 then
                     local cf0, cl0, nf0, nl0 = curve_frame_at(d0)
                     local cf1, cl1, nf1, nl1 = curve_frame_at(d1)
                     if cf0 >= -1.0 and cf1 >= -1.0 then
-                        local x0, y0, sc0 = proj(cl0 + nl0 * lat, cf0 + nf0 * lat + EGO_PROJ_FWD)
-                        local x1, y1 = proj(cl1 + nl1 * lat, cf1 + nf1 * lat + EGO_PROJ_FWD)
+                        local k0 = 1.0 - 0.35 * B.clamp((math.abs(nf0) - 0.55) / 0.45, 0.0, 1.0)
+                        local k1 = 1.0 - 0.35 * B.clamp((math.abs(nf1) - 0.55) / 0.45, 0.0, 1.0)
+                        local x0, y0, sc0 = proj(cl0 + nl0 * (lat * k0), cf0 + nf0 * (lat * k0) + EGO_PROJ_FWD)
+                        local x1, y1 = proj(cl1 + nl1 * (lat * k1), cf1 + nf1 * (lat * k1) + EGO_PROJ_FWD)
                         vise.ui.draw_line(x0, y0, x1, y1, cr, cg, cb, ca, 1.0 + 0.6 * sc0)
                     end
                 end
@@ -974,7 +992,7 @@ local function draw_radar_box(ox, oy, rw, rh, dt: number)
         end
     end
 
-    if B.get_ui_status_id() == "light" then
+    if B.get_ui_status_id() == "light" and road_max_s >= 13.5 then
         local cf, cl, nf, nl = curve_frame_at(13.5)
         local lx0, ly0 = proj(cl - nl * 1.75, cf - nf * 1.75 + EGO_PROJ_FWD)
         local lx1, ly1 = proj(cl + nl * 1.75, cf + nf * 1.75 + EGO_PROJ_FWD)
@@ -983,7 +1001,7 @@ local function draw_radar_box(ox, oy, rw, rh, dt: number)
 
     if B.state.auto == 2 then
         -- 1. Main GPS ribbon always stays centered on the real GPS route (only shifts slightly for parking).
-        local max_s = if B.get_ui_status_id() == "light" then 14.5 elseif B.get_ui_status_id() == "parking" then 26.0 else 60.0
+        local max_s = math.min(road_max_s, if B.get_ui_status_id() == "light" then 14.5 elseif B.get_ui_status_id() == "parking" then 26.0 else 60.0)
         local rr, rg, rb = state_rgb(B.get_ui_status_id())
         local prev_lx, prev_ly, prev_rx, prev_ry = nil, nil, nil, nil
         for s_m = 0.0, max_s, 2.5 do
@@ -1051,12 +1069,54 @@ local function draw_radar_box(ox, oy, rw, rh, dt: number)
 
     local blink_on = (math.floor(B.get_now_ms() / 240.0) % 2) == 0
     local is_braking = (B.state :: any).ui_braking == true
-    local function draw_car(lat_m, proj_fwd, hw_m, br, bg, bb, er, eg, eb, is_ego: boolean, blk: number, oncoming: boolean, is_lead: boolean)
+    local function draw_car(lat_m, proj_fwd, hw_m, br, bg, bb, er, eg, eb, is_ego: boolean, blk: number, oncoming: boolean, is_lead: boolean, hl_m: number?, is_boat: boolean?)
+        local wid_m = hw_m * 2.0
+        local len_m = (hl_m or 2.4) * 2.0
+        local is_moto = (not is_boat) and (wid_m < 1.15)
+        local is_truck = (not is_boat) and (not is_moto) and (len_m >= 6.8)
+        local is_suv = (not is_boat) and (not is_moto) and (not is_truck) and (len_m >= 5.3 or wid_m >= 2.2)
+
         local cx, cy, s = proj(lat_m, proj_fwd)
-        local cw = B.clamp(hw_m * 11.5, 18.0, 34.0) * s
-        local ch = (if is_ego then 16.0 else 15.0) * s
+        local cw = if is_moto
+            then B.clamp(wid_m * 11.0, 8.0, 12.0) * s
+            elseif is_truck
+            then B.clamp(hw_m * 12.2, 24.0, 38.0) * s
+            elseif is_suv
+            then B.clamp(hw_m * 11.8, 21.0, 35.0) * s
+            elseif is_boat
+            then B.clamp(hw_m * 11.2, 16.0, 30.0) * s
+            else B.clamp(hw_m * 11.5, 18.0, 32.0) * s
+        local base_h = if is_moto then 12.0 elseif is_truck then 24.0 elseif is_suv then 18.5 elseif is_boat then 20.0 else 15.0
+        local ch = (if is_ego then base_h + 1.0 else base_h) * s
         local x0, y0 = cx - cw * 0.5, cy - ch
-        local rd = math.max(2.0, 4.0 * s)
+        local rd = math.max(2.0, (if is_moto then 5.0 elseif is_truck then 3.0 else 4.0) * s)
+        local th = math.max(1.5, 2.2 * s)
+
+        if is_boat then
+            -- Sleek boat / jet ski silhouette with pointed bow and subtle wake lines
+            vise.ui.draw_line(cx - cw * 0.35, cy + 1.5 * s, cx - cw * 0.72, cy + 9.0 * s, 0.38, 0.65, 0.98, 0.40, math.max(1.2, 1.8 * s))
+            vise.ui.draw_line(cx + cw * 0.35, cy + 1.5 * s, cx + cw * 0.72, cy + 9.0 * s, 0.38, 0.65, 0.98, 0.40, math.max(1.2, 1.8 * s))
+            local stern_y = cy
+            local shoulder_y = y0 + ch * 0.42
+            local bow_y = y0 - ch * 0.14
+            -- Hull shadow
+            vise.ui.draw_rect(x0 - cw * 0.06, cy - 2.5 * s, cw * 1.12, math.max(2.5, 4.5 * s), 0.0, 0.0, 0.0, 0.36, rd)
+            -- Stern/mid body
+            vise.ui.draw_rect(x0, shoulder_y, cw, stern_y - shoulder_y, br, bg, bb, 0.94, math.max(1.5, 2.5 * s))
+            -- Tapered bow outline & fill core
+            vise.ui.draw_line(x0, shoulder_y, cx, bow_y, er, eg, eb, 1.0, math.max(1.3, 1.8 * s))
+            vise.ui.draw_line(x0 + cw, shoulder_y, cx, bow_y, er, eg, eb, 1.0, math.max(1.3, 1.8 * s))
+            vise.ui.draw_line(x0, shoulder_y, x0, stern_y, er, eg, eb, 1.0, math.max(1.1, 1.4 * s))
+            vise.ui.draw_line(x0 + cw, shoulder_y, x0 + cw, stern_y, er, eg, eb, 1.0, math.max(1.1, 1.4 * s))
+            vise.ui.draw_line(x0, stern_y, x0 + cw, stern_y, er, eg, eb, 1.0, math.max(1.1, 1.4 * s))
+            vise.ui.draw_line((x0 + cx) * 0.5, (shoulder_y + bow_y) * 0.5, (x0 + cw + cx) * 0.5, (shoulder_y + bow_y) * 0.5, br, bg, bb, 0.94, math.max(2.0, (shoulder_y - bow_y) * 0.45))
+            -- Cockpit windshield
+            vise.ui.draw_rect(x0 + cw * 0.22, shoulder_y + ch * 0.08, cw * 0.56, ch * 0.24, 0.06, 0.08, 0.12, 0.85, math.max(1.0, 2.0 * s))
+            -- Rear stern marker
+            vise.ui.draw_rect(cx - cw * 0.16, cy - th - 1.0 * s, cw * 0.32, th, 0.94, 0.27, 0.27, 0.92, 1.0)
+            return
+        end
+
         -- Brake-light bloom behind ego
         if is_ego and is_braking then
             vise.ui.draw_rect(x0 - cw * 0.22, cy - 3.0 * s, cw * 1.44, math.max(5.0, 9.0 * s), 0.95, 0.18, 0.18, 0.38, rd + 2.0)
@@ -1064,19 +1124,46 @@ local function draw_radar_box(ox, oy, rw, rh, dt: number)
         vise.ui.draw_rect(x0 - cw * 0.08, cy - 3.0 * s, cw * 1.16, math.max(2.5, 5.0 * s), 0.0, 0.0, 0.0, 0.45, rd)
         vise.ui.draw_rect(x0, y0, cw, ch, br, bg, bb, 0.95, rd)
         vise.ui.draw_rect_outline(x0, y0, cw, ch, er, eg, eb, 1.0, rd, math.max(1.0, 1.2 * s))
-        vise.ui.draw_rect(x0 + cw * 0.16, y0 + ch * 0.18, cw * 0.68, ch * 0.40, 0.06, 0.08, 0.12, 0.82, math.max(1.0, 2.0 * s))
-        local th = math.max(1.5, 2.2 * s)
-        if oncoming then
-            -- Warm-white/ice headlights facing ego + subtle glow cone
-            vise.ui.draw_rect(x0 + cw * 0.04, cy - 1.0 * s, cw * 0.92, math.max(3.5, 6.0 * s), 0.98, 0.96, 0.86, 0.16, 2.0)
-            vise.ui.draw_rect(x0 + cw * 0.10, cy - th - 1.0 * s, cw * 0.22, th, 0.98, 0.96, 0.86, 0.98, 1.0)
-            vise.ui.draw_rect(x0 + cw * 0.68, cy - th - 1.0 * s, cw * 0.22, th, 0.98, 0.96, 0.86, 0.98, 1.0)
-        elseif is_ego and is_braking then
-            -- Full-width bright red Tesla brake lightbar
-            vise.ui.draw_rect(x0 + cw * 0.06, cy - th - 1.0 * s, cw * 0.88, th * 1.15, 1.0, 0.16, 0.16, 1.0, 1.0)
+
+        if is_moto then
+            -- Compact rider helmet dot + single centered light
+            draw_circle_filled(cx, y0 + ch * 0.38, math.max(1.8, cw * 0.34), 0.08, 0.10, 0.14, 0.90)
+            if oncoming then
+                draw_circle_filled(cx, cy - th - 1.0 * s, math.max(1.6, 2.4 * s), 0.98, 0.96, 0.86, 0.98)
+            else
+                draw_circle_filled(cx, cy - th - 0.8 * s, math.max(1.4, 2.1 * s), 0.94, 0.27, 0.27, 0.96)
+            end
         else
-            vise.ui.draw_rect(x0 + cw * 0.10, cy - th - 1.0 * s, cw * 0.22, th, 0.94, 0.27, 0.27, 0.95, 1.0)
-            vise.ui.draw_rect(x0 + cw * 0.68, cy - th - 1.0 * s, cw * 0.22, th, 0.94, 0.27, 0.27, 0.95, 1.0)
+            -- Windshield + distinct roof/cargo geometry per class
+            if is_truck then
+                -- Long flat trailer/box roof highlight
+                vise.ui.draw_rect(x0 + cw * 0.10, y0 + ch * 0.08, cw * 0.80, ch * 0.56, 0.10, 0.12, 0.16, 0.42, math.max(1.0, 1.6 * s))
+                vise.ui.draw_line(x0 + cw * 0.10, y0 + ch * 0.64, x0 + cw * 0.90, y0 + ch * 0.64, er, eg, eb, 0.38, math.max(0.8, 1.0 * s))
+                vise.ui.draw_rect(x0 + cw * 0.14, y0 + ch * 0.68, cw * 0.72, ch * 0.16, 0.06, 0.08, 0.12, 0.78, math.max(1.0, 1.5 * s))
+            elseif is_suv then
+                -- Taller SUV/pickup flat roof panel + rear glass
+                vise.ui.draw_rect(x0 + cw * 0.14, y0 + ch * 0.12, cw * 0.72, ch * 0.26, 0.14, 0.17, 0.22, 0.55, math.max(1.0, 1.8 * s))
+                vise.ui.draw_rect(x0 + cw * 0.15, y0 + ch * 0.42, cw * 0.70, ch * 0.30, 0.06, 0.08, 0.12, 0.84, math.max(1.0, 2.0 * s))
+            else
+                vise.ui.draw_rect(x0 + cw * 0.16, y0 + ch * 0.18, cw * 0.68, ch * 0.40, 0.06, 0.08, 0.12, 0.82, math.max(1.0, 2.0 * s))
+            end
+            if oncoming then
+                -- Warm-white/ice headlights facing ego + subtle glow cone
+                vise.ui.draw_rect(x0 + cw * 0.04, cy - 1.0 * s, cw * 0.92, math.max(3.5, 6.0 * s), 0.98, 0.96, 0.86, 0.16, 2.0)
+                vise.ui.draw_rect(x0 + cw * 0.10, cy - th - 1.0 * s, cw * 0.22, th, 0.98, 0.96, 0.86, 0.98, 1.0)
+                vise.ui.draw_rect(x0 + cw * 0.68, cy - th - 1.0 * s, cw * 0.22, th, 0.98, 0.96, 0.86, 0.98, 1.0)
+            elseif is_ego and is_braking then
+                -- Full-width bright red Tesla brake lightbar
+                vise.ui.draw_rect(x0 + cw * 0.06, cy - th - 1.0 * s, cw * 0.88, th * 1.15, 1.0, 0.16, 0.16, 1.0, 1.0)
+            else
+                vise.ui.draw_rect(x0 + cw * 0.10, cy - th - 1.0 * s, cw * 0.22, th, 0.94, 0.27, 0.27, 0.95, 1.0)
+                vise.ui.draw_rect(x0 + cw * 0.68, cy - th - 1.0 * s, cw * 0.22, th, 0.94, 0.27, 0.27, 0.95, 1.0)
+                if is_truck then
+                    -- Upper trailer marker lights on trucks/buses
+                    vise.ui.draw_rect(x0 + cw * 0.08, y0 + 1.5 * s, cw * 0.12, math.max(1.2, 1.8 * s), 0.96, 0.27, 0.27, 0.88, 1.0)
+                    vise.ui.draw_rect(x0 + cw * 0.80, y0 + 1.5 * s, cw * 0.12, math.max(1.2, 1.8 * s), 0.96, 0.27, 0.27, 0.88, 1.0)
+                end
+            end
         end
         if is_lead then
             local by_top = y0 - 4.5 * s
@@ -1094,17 +1181,54 @@ local function draw_radar_box(ox, oy, rw, rh, dt: number)
     local function draw_npc_entry(c)
         local fwd, lat, hw = tonumber(c[1]) or 0, tonumber(c[2]) or 0, tonumber(c[3]) or 1.0
         local dir, lead, blk = tonumber(c[4]) or 0, tonumber(c[5]) or 0, tonumber(c[6]) or 0
+        local hl = tonumber(c[7]) or 2.4
         local draw_fwd = B.clamp(fwd + EGO_PROJ_FWD, 1.4, 62.0)
         if dir == -1 then
-            draw_car(lat, draw_fwd, hw, 0.68, 0.28, 0.28, 0.94, 0.27, 0.27, false, blk, true, false)
+            draw_car(lat, draw_fwd, hw, 0.68, 0.28, 0.28, 0.94, 0.27, 0.27, false, blk, true, false, hl, false)
         elseif lead == 1 then
             if B.get_ui_status_id() == "light" or B.get_ui_status_id() == "overtake" then
-                draw_car(lat, draw_fwd, hw, 0.47, 0.53, 0.62, 0.96, 0.62, 0.04, false, blk, false, true)
+                draw_car(lat, draw_fwd, hw, 0.47, 0.53, 0.62, 0.96, 0.62, 0.04, false, blk, false, true, hl, false)
             else
-                draw_car(lat, draw_fwd, hw, 0.47, 0.53, 0.62, 0.38, 0.65, 0.98, false, blk, false, true)
+                draw_car(lat, draw_fwd, hw, 0.47, 0.53, 0.62, 0.38, 0.65, 0.98, false, blk, false, true, hl, false)
             end
         else
-            draw_car(lat, draw_fwd, hw, 0.39, 0.44, 0.52, 1.0, 1.0, 1.0, false, blk, false, false)
+            draw_car(lat, draw_fwd, hw, 0.39, 0.44, 0.52, 1.0, 1.0, 1.0, false, blk, false, false, hl, false)
+        end
+    end
+
+    local function draw_ped(lat_m, proj_fwd, in_lane: boolean)
+        local cx, cy, s = proj(lat_m, proj_fwd)
+        local r_head = math.max(1.4, 2.2 * s)
+        local tw = math.max(2.8, 4.8 * s)
+        local th = math.max(4.4, 7.6 * s)
+        local pr, pg, pb = if in_lane then 0.98 else 0.80, if in_lane then 0.68 else 0.85, if in_lane then 0.16 else 0.92
+        -- Soft ground shadow
+        vise.ui.draw_rect(cx - tw * 0.72, cy - 1.5 * s, tw * 1.44, math.max(1.8, 3.0 * s), 0.0, 0.0, 0.0, 0.42, 2.0)
+        -- Minimalist Tesla FSD pedestrian silhouette (torso capsule + head circle)
+        vise.ui.draw_rect(cx - tw * 0.5, cy - th, tw, th, pr, pg, pb, 0.92, math.max(1.2, 2.2 * s))
+        draw_circle_filled(cx, cy - th - r_head * 0.95, r_head, pr, pg, pb, 0.96)
+        if in_lane then
+            draw_circle_outline(cx, cy - th * 0.55, math.max(4.0, 6.2 * s), 0.98, 0.68, 0.16, 0.55, 1.0, 14)
+        end
+    end
+
+    -- Draw nearby on-foot pedestrians sorted back-to-front behind/around vehicles.
+    if B.radar_fresh() and B.get_ap_radar() ~= nil and type(B.get_ap_radar().peds) == "table" then
+        local peds = {}
+        for _, p in ipairs(B.get_ap_radar().peds) do
+            if type(p) == "table" and #p >= 2 then
+                local fwd = tonumber(p[1]) or 0.0
+                local lat = tonumber(p[2]) or 0.0
+                if fwd >= -3.0 and fwd <= 42.0 and math.abs(lat) <= 11.5 then
+                    table.insert(peds, { fwd = fwd, lat = lat })
+                end
+            end
+        end
+        table.sort(peds, function(a, b) return a.fwd > b.fwd end)
+        for _, p in ipairs(peds) do
+            local draw_fwd = B.clamp(p.fwd + EGO_PROJ_FWD, 0.9, 52.0)
+            local in_lane = p.fwd > 0.0 and p.fwd < 24.0 and math.abs(p.lat) < 2.1
+            draw_ped(p.lat, draw_fwd, in_lane)
         end
     end
 
@@ -1135,11 +1259,14 @@ local function draw_radar_box(ox, oy, rw, rh, dt: number)
         end
     end
 
-    -- Ego vehicle at EGO_PROJ_FWD
+    -- Ego vehicle at EGO_PROJ_FWD (uses real radar width/length and boat silhouette when kind == 3)
+    local ego_hw = if B.radar_fresh() then math.max(0.42, (B.rnum("mw", 2.1)) * 0.5) else 1.05
+    local ego_hl = if B.radar_fresh() then math.max(1.0, (B.rnum("ml", 4.8)) * 0.5) else 2.4
+    local ego_is_boat = (B.state.kind == 3)
     if B.state.auto == 2 then
-        draw_car(0.0, EGO_PROJ_FWD, 1.05, 0.90, 0.93, 0.96, 0.38, 0.65, 0.98, true, B.get_ap_blinker(), false, false)
+        draw_car(0.0, EGO_PROJ_FWD, ego_hw, 0.90, 0.93, 0.96, 0.38, 0.65, 0.98, true, B.get_ap_blinker(), false, false, ego_hl, ego_is_boat)
     else
-        draw_car(0.0, EGO_PROJ_FWD, 1.05, 0.90, 0.93, 0.96, 0.58, 0.64, 0.72, true, B.get_ap_blinker(), false, false)
+        draw_car(0.0, EGO_PROJ_FWD, ego_hw, 0.90, 0.93, 0.96, 0.58, 0.64, 0.72, true, B.get_ap_blinker(), false, false, ego_hl, ego_is_boat)
     end
 
     -- Rear/blind-spot cars drawn after ego so near-side flanks stay legible
@@ -1374,7 +1501,7 @@ vise.ui.on_hud(function()
     draw_circle_filled(px + 32, py + 30, 17.0, 0.24, 0.42, 0.88, 0.22)
     draw_circle_outline(px + 32, py + 30, 17.0, 0.38, 0.65, 0.98, 0.52, 1.0, 24)
     draw_coil_spiral(px + 32, py + 30, 19.0)
-    vise.ui.draw_text(px + 58, py + 13, "Coil FSD  v1.0.1", 1.0, 1.0, 1.0, 1.0)
+    vise.ui.draw_text(px + 58, py + 13, "Coil FSD  v1.1.0", 1.0, 1.0, 1.0, 1.0)
     vise.ui.draw_text(px + 58, py + 32, "Full Self-Driving · VISE", 0.55, 0.59, 0.65, 1.0)
 
     local close_txt = vk_label(B.cfg.menu_vk)

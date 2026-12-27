@@ -39,9 +39,14 @@ namespace {
 constexpr std::uint32_t kExpectedCoffTimestamp = 0x6AF783D4u;
 constexpr std::uint64_t kExpectedImageSize = 0x0B06D000ull;
 
-// Verified GTA VI 1.0.2.1 vehicle/entity offsets (corroborated by ViceX, GotTwoApples, FasterMP).
+// Verified GTA VI 1.0.2.1 vehicle/entity/ped offsets (corroborated by ViceX, GotTwoApples, FasterMP, VI-CopBlips).
 constexpr std::uint32_t kVehiclePoolRva = 0xABBE8C8u;
+constexpr std::uint32_t kPedPoolRva = 0x0ABB6918u;
 constexpr std::uint32_t kCurrentVehicleRva = 0xAB760C8u;
+constexpr std::size_t kMaxVisPeds = 14u;
+constexpr float kPedMinFwdM = -3.0f;
+constexpr float kPedMaxFwdM = 42.0f;
+constexpr float kPedMaxAbsLatM = 11.5f;
 constexpr std::uint32_t kScriptHandleRva = 0x2A6520u;
 constexpr std::uint8_t kScriptHandlePrologue[16] = {
     0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x38, 0xC5, 0xF8, 0x57, 0xC0, 0x48, 0x89, 0xD6};
@@ -294,10 +299,23 @@ struct VisCar {
     float fwd = 0.0f;
     float lat = 0.0f;
     float hw = 1.0f;
+    float hl = kDefaultHalfLenM;
     int dir = 0;
     int is_lead = 0;
     int blk = 0;
     std::uintptr_t ent = 0;
+};
+
+struct VehFootprint {
+    float fwd = 0.0f;
+    float lat = 0.0f;
+    float hl = 2.6f;
+    float hw = 1.2f;
+};
+
+struct VisPed {
+    float fwd = 0.0f;
+    float lat = 0.0f;
 };
 
 struct Vec3 {
@@ -362,6 +380,9 @@ struct State {
     std::unordered_map<std::uint32_t, VehDims> ent_dims;
     std::unordered_map<std::uint64_t, VehDims> model_dims;
     std::vector<std::uint32_t> flags_buf;
+    std::vector<std::uint32_t> ped_flags_buf;
+    bool logged_ped_pool = false;
+    bool logged_ped_fail = false;
     int road_my_lanes = 2;
     int road_lanes_cand = 2;
     int road_lanes_streak = 0;
@@ -1487,6 +1508,8 @@ void scan_vehicles(double dt) noexcept {
 
     std::vector<VisCar> vis;
     vis.reserve(64);
+    std::vector<VehFootprint> veh_boxes;
+    veh_boxes.reserve(64);
 
     const float max_r2 = kMaxRadiusM * kMaxRadiusM;
     for (std::uint32_t i = 0; i < pool.count; ++i) {
@@ -1585,7 +1608,10 @@ void scan_vehicles(double dt) noexcept {
         }
 
         if (fwd >= kVisMinFwdM && fwd <= kVisMaxFwdM && std::fabs(lat) <= kVisMaxAbsLatM) {
-            vis.push_back(VisCar{fwd, lat, o_dims.half_wid, dir, 0, 0, ent});
+            vis.push_back(VisCar{fwd, lat, o_dims.half_wid, o_dims.half_len, dir, 0, 0, ent});
+        }
+        if (fwd >= -8.0f && fwd <= 50.0f && std::fabs(lat) <= 14.0f) {
+            veh_boxes.push_back(VehFootprint{fwd, lat, o_hl_proj + 0.35f, o_hw_proj + 0.30f});
         }
     }
 
@@ -1629,7 +1655,64 @@ void scan_vehicles(double dt) noexcept {
             it = (g_state.frame_stamp - it->second.stamp > 60u) ? g_state.ent_dims.erase(it) : std::next(it);
     }
 
-    char json[2048] = {};
+    // Read nearby on-foot pedestrians from verified 1.0.2.1 ped pool (zero hooks, zero writes).
+    std::vector<VisPed> vis_peds;
+    PoolInfo ped_pool{};
+    if (read_pool(g_state.base, kPedPoolRva, ped_pool)) {
+        g_state.ped_flags_buf.resize(ped_pool.count);
+        if (read_mem(ped_pool.flags, g_state.ped_flags_buf.data(), static_cast<std::size_t>(ped_pool.count) * 4u)) {
+            if (!g_state.logged_ped_pool) {
+                g_state.logged_ped_pool = true;
+                char pmsg[96] = {};
+                std::snprintf(pmsg, sizeof(pmsg), "fsd-radar: ped pool ready (count=%u stride=%u)", ped_pool.count, ped_pool.size);
+                log_msg(g_state.host, VISE_LOG_INFO, pmsg);
+            }
+            vis_peds.reserve(32);
+            const float ped_max_r2 = (kPedMaxFwdM + kPedMaxAbsLatM) * (kPedMaxFwdM + kPedMaxAbsLatM);
+            for (std::uint32_t i = 0; i < ped_pool.count; ++i) {
+                if (!slot_used(g_state.ped_flags_buf[i], ped_pool.mask)) continue;
+                const std::uintptr_t pent = ped_pool.storage + static_cast<std::uintptr_t>(i) * ped_pool.size;
+                std::uintptr_t pvt = 0;
+                if (!read_val(pent, pvt) || pvt < 0x10000u) continue;
+                float ppos[3] = {};
+                if (!unpack_position(pent, ppos)) continue;
+                const float dx = ppos[0] - my_pos[0];
+                const float dy = ppos[1] - my_pos[1];
+                const float dz = ppos[2] - my_pos[2];
+                const float d2 = dx * dx + dy * dy;
+                // Skip player inside ego car and far entities.
+                if (d2 < 1.35f * 1.35f || d2 > ped_max_r2) continue;
+                const float fwd = dx * my_fwd[0] + dy * my_fwd[1];
+                const float lat = dx * my_right[0] + dy * my_right[1];
+                if (fwd < kPedMinFwdM || fwd > kPedMaxFwdM || std::fabs(lat) > kPedMaxAbsLatM) continue;
+                const float dz_rel = dz - fwd * my_fwd_slope;
+                const float max_dz = (std::fabs(fwd) > kMaxDzFarDistM) ? kMaxDzFarM : kMaxDzNearM;
+                if (std::fabs(dz_rel) > max_dz) continue;
+                // Skip pedestrians seated inside any nearby vehicle (including ego car footprint).
+                if (std::fabs(fwd) <= my_dims.half_len + 0.35f && std::fabs(lat) <= my_dims.half_wid + 0.30f) continue;
+                bool in_veh = false;
+                for (const auto& vb : veh_boxes) {
+                    if (std::fabs(fwd - vb.fwd) <= vb.hl && std::fabs(lat - vb.lat) <= vb.hw) {
+                        in_veh = true;
+                        break;
+                    }
+                }
+                if (in_veh) continue;
+                vis_peds.push_back(VisPed{fwd, lat});
+            }
+            if (vis_peds.size() > kMaxVisPeds) {
+                std::sort(vis_peds.begin(), vis_peds.end(), [](const VisPed& a, const VisPed& b) {
+                    return (a.fwd * a.fwd + a.lat * a.lat) < (b.fwd * b.fwd + b.lat * b.lat);
+                });
+                vis_peds.resize(kMaxVisPeds);
+            }
+        }
+    } else if (!g_state.logged_ped_fail) {
+        g_state.logged_ped_fail = true;
+        log_msg(g_state.host, VISE_LOG_WARN, "fsd-radar: ped pool unavailable (0x0ABB6918)");
+    }
+
+    char json[2816] = {};
     JsonBuf jb(json, sizeof(json));
     if (!jb.appendf(
             "{\"ok\":true,\"n\":%d,\"spd\":%.1f,\"sz\":%d,\"ml\":%.1f,\"mw\":%.1f,"
@@ -1658,15 +1741,26 @@ void scan_vehicles(double dt) noexcept {
     }
 
     for (std::size_t i = 0; i < vis.size(); ++i) {
-        char cbuf[64] = {};
-        const int cn = std::snprintf(cbuf, sizeof(cbuf), "%s[%.1f,%.1f,%.1f,%d,%d,%d]",
+        char cbuf[72] = {};
+        const int cn = std::snprintf(cbuf, sizeof(cbuf), "%s[%.1f,%.1f,%.1f,%d,%d,%d,%.1f]",
                                      i > 0u ? "," : "",
                                      static_cast<double>(clean_f(vis[i].fwd)),
                                      static_cast<double>(clean_f(vis[i].lat)),
                                      static_cast<double>(vis[i].hw),
-                                     vis[i].dir, vis[i].is_lead, vis[i].blk);
+                                     vis[i].dir, vis[i].is_lead, vis[i].blk,
+                                     static_cast<double>(vis[i].hl));
         if (cn <= 0 || static_cast<std::size_t>(cn) + 2u >= jb.remaining()) break;
         jb.append_lit(cbuf);
+    }
+    if (!jb.append_lit("],\"peds\":[")) return;
+    for (std::size_t i = 0; i < vis_peds.size(); ++i) {
+        char pbuf[40] = {};
+        const int pn = std::snprintf(pbuf, sizeof(pbuf), "%s[%.1f,%.1f]",
+                                     i > 0u ? "," : "",
+                                     static_cast<double>(clean_f(vis_peds[i].fwd)),
+                                     static_cast<double>(clean_f(vis_peds[i].lat)));
+        if (pn <= 0 || static_cast<std::size_t>(pn) + 2u >= jb.remaining()) break;
+        jb.append_lit(pbuf);
     }
     if (!jb.append_lit("]}")) return;
 

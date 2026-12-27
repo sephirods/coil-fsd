@@ -40,7 +40,7 @@ Drive across Vice City without touching the wheel. **Coil FSD** is a standalone 
   - **Fast** — drives 55% above the speed limit and runs red lights when clear.
   - **Race** — no speed cap, aggressive passing, runs red lights when clear.
 - **Smart overtaking:** uses the game's smooth vehicle autopilot for natural lane changes. In **Race** mode, the `Smart overtaking` toggle enables oncoming-lane passing only when the radar confirms oncoming traffic and blind spots are clear — shifting the GPS ribbon to amber with a directional arrow on the mini-display.
-- **Live FSD mini-display:** shows your speed, road speed limit, upcoming turn arrow and distance, curved road lanes matched to the real street, nearby traffic (with brake lights, oncoming headlights, and blind-spot alerts), and remaining trip distance.
+- **Live FSD mini-display:** shows your speed, road speed limit, upcoming turn arrow and distance, curved road lanes matched to the real street, nearby traffic scaled by real vehicle type (**cars, SUVs/pickups, trucks/buses, motorcycles, and boats/jet skis**), **on-foot pedestrians** (amber alert when stepping into your lane), brake lights, oncoming headlights, blind-spot alerts, and remaining trip distance.
 - **Instant takeover:** press gas or brake anytime and you immediately have the wheel back.
 - **Built-in settings menu (`F1`):** customize everything in-game with keyboard, controller, or mouse — in **English** or **Español**.
 - **Works on land and sea:** supports cars, motorcycles (gentler anti-drift), boats, and jet skis. Leaves planes, helicopters, trains, and bicycles alone.
@@ -51,7 +51,7 @@ Drive across Vice City without touching the wheel. **Coil FSD** is a standalone 
 
 ## Quick Install
 
-1. Download **`CoilFSD-v1.0.1.zip`** from the [latest release](https://github.com/sephirods/coil-fsd/releases/latest).
+1. Download **`CoilFSD-v1.1.0.zip`** from the [latest release](https://github.com/sephirods/coil-fsd/releases/latest).
 2. Extract the zip directly into your VISE/LARP **`bin`** folder.
    - It places `plugins/fsd-radar.asi`, `scripts/fsd.luau`, and `scripts/lib/fsd_ui.luau`.
 3. Launch the game, get in a vehicle, set a waypoint on the map, and press **`LB + D-Pad Right`** (or **`Numpad 1`**).
@@ -97,7 +97,7 @@ Every key and controller button can be remapped inside **`F1 → Controls`**.
 ### Architecture
 
 - **`plugins/fsd_radar.cpp` (`fsd-radar.asi`)** — Read-only C++20 VISE plugin (`KERNEL32.dll`, `USER32.dll`, UCRT only). **Zero D3D12 / DXGI / MinHook hooks** and zero game memory writes, so it is safe alongside DLSS, XeSS, FSR, and Frame Generation `2x+`.
-  - `fsd:radar` (10 Hz): full vehicle-pool scan, pitch-compensated bridge/underpass vertical filter, real bounding-box dimensions, dynamic rear blind-spot margin, NPC turn-signal state, and the 16 closest vehicles (lead car guaranteed).
+  - `fsd:radar` (10 Hz): full vehicle-pool & on-foot ped-pool (`0x0ABB6918`) scan, pitch-compensated bridge/underpass vertical filter, real bounding-box width & length, dynamic rear blind-spot margin, NPC turn-signal state, up to 16 closest vehicles (lead car guaranteed), and up to 14 closest on-foot pedestrians (filtering seated occupants).
   - `fsd:gps` (10 Hz): direct read-only GPS manager reader (`Slot 0` waypoint / `Slot 1` mission, skips `RydeMe` Slot 2 and race through-points), ordered local curve ahead, local sharp-bend detector, remaining arc-length, and native turn-by-turn instructions.
   - `fsd:roads` (10 Hz, queried ~4 Hz): current road lane count (`PATH::GET_NTH_CLOSEST_VEHICLE_NODE_ID_WITH_HEADING`) stabilized over 6 consecutive readings.
   - `fsd:mouse` (~30 Hz while panel open): Win32 cursor & click bridge restricted to the foreground game window.
