@@ -3198,7 +3198,7 @@ end
     local st_wh: any = state
     st_wh.wander_hold = false
     st_wh.wander_stop_since_ms = -1.0
-    if state.auto == 2 and not ap_parking and ap_using_gps and on and state.kind ~= 3 and speed < 0.05 and ap_dest_x ~= nil and ap_dest_y ~= nil and ap_dest_z ~= nil then
+    if state.auto == 2 and not ap_parking and ap_using_gps and on and state.kind ~= 3 and speed < 0.5 and ap_dest_x ~= nil and ap_dest_y ~= nil and ap_dest_z ~= nil then
         if (st_wh.ap_stop_since_ms or -1.0) < 0.0 then
             st_wh.ap_stop_since_ms = now_ms
             st_wh.ap_cap_logged = false
