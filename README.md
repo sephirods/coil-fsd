@@ -43,7 +43,7 @@ Drive across Vice City without touching the wheel. **Coil FSD** is a standalone 
 - **Live FSD mini-display:** shows your speed and distance automatically in **metric (`km/h`, `m`, `km`) or imperial (`mph`, `ft`, `mi`)** to match your game setting, road speed limit, upcoming turn arrow and distance, curved road lanes matched to the real street, nearby traffic scaled by real vehicle type (**cars, SUVs/pickups, trucks/buses, motorcycles, and boats/jet skis**), **on-foot pedestrians** (amber alert when stepping into your lane), brake lights, oncoming headlights, blind-spot alerts, and remaining trip distance.
 - **Instant takeover:** press gas or brake anytime and you immediately have the wheel back.
 - **Built-in settings menu (`F1`):** customize everything in-game with keyboard, controller, or mouse — in **English** or **Español**.
-- **Works on land and sea:** supports cars, motorcycles (gentler anti-drift), boats, and jet skis. Leaves planes, helicopters, trains, and bicycles alone.
+- **Works on land, sea, and air:** supports cars, motorcycles (gentler anti-drift), boats & jet skis (hold `X` to disengage), helicopters (live cruise altitude presets `40 / 80 / 130 / 200 m`), and planes with a dedicated sky HUD (compass, altitude, and heading).
 - **Optional minimap dots:** show nearby cars directly on GTA's own minimap (off by default).
 - **Optional always-on display:** keep the FSD screen visible inside your vehicle even when no driving mode is active (off by default).
 
@@ -51,7 +51,7 @@ Drive across Vice City without touching the wheel. **Coil FSD** is a standalone 
 
 ## Quick Install
 
-1. Download **`CoilFSD-v1.1.1.zip`** from the [latest release](https://github.com/sephirods/coil-fsd/releases/latest).
+1. Download **`CoilFSD-v2.0.0.zip`** from the [latest release](https://github.com/sephirods/coil-fsd/releases/latest).
 2. Extract the zip directly into your VISE/LARP **`bin`** folder.
    - It places `plugins/fsd-radar.asi`, `scripts/fsd.luau`, and `scripts/lib/fsd_ui.luau`.
 3. Launch the game, get in a vehicle, set a waypoint on the map, and press **`LB + D-Pad Right`** (or **`Numpad 1`**).
@@ -67,11 +67,13 @@ Every key and controller button can be remapped inside **`F1 → Controls`**.
 | Action | Controller | Keyboard |
 | --- | --- | --- |
 | Start / Switch mode | `LB + D-Pad Left / Right` | `Numpad 1` |
+| Heli cruise altitude | `LB + D-Pad Up / Down` | `F1 → Heli Mode` |
+| Boat disengage | Hold `X` | — |
 | Take over / Stop | `LT` or `RT` | `S` or `W` |
 | Open settings panel | — | `F1` |
 | Navigate panel | `LB / RB`, `D-Pad`, `A`, `B` | `Q / E`, `Arrows`, `Enter`, `Esc` |
 
-*`LB + D-Pad Up/Down` and `Numpad 2 / -` are left free for other mods.*
+*`Numpad 2 / -` are left free for other mods.*
 
 ---
 
@@ -120,6 +122,7 @@ Releases are built and packaged automatically by GitHub Actions (`.github/workfl
 
 Licensed under the [MIT License](LICENSE). Built with gratitude on community research:
 
+- [EraSoftware/AutoDriveUnlocked](https://github.com/EraSoftware/AutoDriveUnlocked) (Polaris, MIT) — aircraft, boat water-snapping, stuck-watch/curve-lookahead, and chunked radar/velocity-tracking design.
 - [mirrox1337/better-driving](https://github.com/mirrox1337/better-driving) (MIT) — original base autopilot concept.
 - [letilav0/VISE](https://github.com/letilav0/VISE) (MIT) — script host ABI and DX12 ImGui HUD bridge.
 - [IkBrian/VI-CopBlips](https://github.com/IkBrian/VI-CopBlips) (MIT) — minimap-only person-dot blip research (`0x811F9939`).

@@ -1,8 +1,12 @@
--- Coil FSD v1.1.1 — Standalone Full Self-Driving script for GTA VI 1.0.2.1 (VISE Luau)
+-- Coil FSD v2.0.0 — Standalone Full Self-Driving script for GTA VI 1.0.2.1 (VISE Luau)
 -- Pairs with plugins/fsd-radar.asi ("fsd:radar", "fsd:hud", "fsd:toast", "fsd:cmd").
 --
--- Attribution: Driving-math helpers (clamp/fade/across_along/wet_factor/hold_power/
--- step_autodrive) and base steadying concept are adapted from mirrox1337/better-driving (MIT).
+-- Attribution:
+--   * Driving-math helpers (clamp/fade/across_along/wet_factor/hold_power/step_autodrive)
+--     and base steadying concept adapted from mirrox1337/better-driving (MIT).
+--   * Heli/plane mission profiles, boat openWater/waterNear snapping, stuck.Watch model,
+--     gps_line bend-speed & wrong-way route penalty, and user-triggered trip skip adapted
+--     from Polaris / EraSoftware/AutoDriveUnlocked (MIT).
 --
 -- Scope (pure FSD only — no manual steadying, manual speed limit, power boost, sturdy,
 -- bulletproof tyres, seatbelt, or vise-menu dependency):
@@ -12,7 +16,8 @@
 --   * Automatic turn signals, anticipatory turn braking, kinematic queue stopping
 --   * Targeted traffic-light & rear reverse guard, garage-friendly arrival parking
 --   * FSD-only anti-drift steadying (cars full, bikes half, auto-off on exit/park)
---   * Boat navigation (TASK_BOAT_MISSION), pause detection, clean unload cleanup
+--   * Boat navigation (SAIL_TO_COORD flags=15 + water snapping), Heli & Plane autopilot
+--   * Differentiated stuck.Watch, optional user-only trip skip, pause detection, clean unload
 --   * Live EN/ES UI state & optional Coil FSD-style toasts + in-game rebindable inputs
 
 local B = {
@@ -32,7 +37,7 @@ local PARK_SPEED = 8.0 -- m/s (~29 km/h) while parking
 -- Kerosene 1.0.2.1 GPS-route cruise flag + recovery constants
 local K_GPS_ROUTE = 0x4000000 -- TASK_VEHICLE_DRIVE_WANDER flag that follows the player's active GPS route
 local BOAT_MISSION_GOTO = 4
-local AP_BOAT_ARRIVE_DIST = 15.0
+local AP_BOAT_ARRIVE_DIST = 25.0
 local AP_SLOW_ZONE_DIST = 80.0
 local AP_SLOW_ZONE_SPEED = 11.1 -- ~40 km/h
 local AP_RETARGET_DIST = 25.0
@@ -44,6 +49,46 @@ local AP_PAST_END_DIST = 40.0
 local AP_CHECK_INTERVAL_MS = 250.0
 local ROAD_SEARCH_RADII = { 10.0, 22.0, 38.0, 60.0, 90.0 }
 local ROAD_SEARCH_DIRS = 8
+
+-- Coil FSD v2.0.0 constants & helpers (single local table to stay well under Luau's 200-local limit).
+-- Adapted from Polaris / EraSoftware/AutoDriveUnlocked (MIT).
+local V2: { [string]: any } = {
+    HELI_SPEEDS = { 30.6, 44.4, 58.3, 66.7 }, -- 110, 160, 210, 240 km/h
+    PLANE_SPEEDS = { 61.1, 83.3, 105.6, 125.0 }, -- 220, 300, 380, 450 km/h
+    MODE_NAMES_HELI = { "Heli 110 km/h", "Heli 160 km/h", "Heli 210 km/h", "Heli 240 km/h" },
+    MODE_NAMES_PLANE = { "Plane 220 km/h", "Plane 300 km/h", "Plane 380 km/h", "Plane 450 km/h" },
+    HELI_ARRIVE_DIST = 60.0,
+    PLANE_ARRIVE_DIST = 250.0,
+    HELI_CRUISE_ALT = 80.0,
+    HELI_ALT_PRESETS = { 40.0, 80.0, 130.0, 200.0 },
+    PLANE_CRUISE_ALT = 200.0,
+    HELI_LAND_TIMEOUT_MS = 45000.0,
+    MISSION_GOTO = 4,
+    MISSION_LAND = 20,
+    PLANE_MIN_AIRBORNE_M = 15.0,
+    WATER_RADII = { 25.0, 50.0, 90.0, 140.0, 200.0, 300.0, 450.0, 700.0 },
+    WATER_DIRS = 12,
+    WATER_FIND_DIST = 900.0,
+    WATER_OPEN_OFFSET = 12.0,
+    STUCK_FASTEST = { first = 1.5, again = 1.5, back_up = 3.0, back_up_again = 6.5, give_up = 11.0 },
+    STUCK_CALM = { first = 2.0, again = 4.0, back_up = 5.5, back_up_again = 8.5, give_up = 11.0 },
+    STUCK_SLOW = { first = 25.0, again = 25.0, back_up = 50.0, back_up_again = 75.0, give_up = 125.0 },
+    STUCK_SOMEWHERE = 12.0,
+    STUCK_MOVES = 7.0,
+    STUCK_STANDS = 1.0,
+    STUCK_TURNS = 0.35,
+    STUCK_TURNS_FOR = 1.5,
+    STUCK_PATIENCE = 90.0,
+    STUCK_QUEUE = 25.0,
+    STUCK_BACK_AND_FORTH = 6.0,
+    BEND_CUTS = 1.0,
+    BEND_BEFORE = 10.0,
+    BEND_REACHES = { 2, 3, 4, 6, 8, 12 },
+    BEND_GRIP_CAR = 12.0,
+    BEND_GRIP_BIKE = 9.0,
+    EASE_DECEL = 3.5,
+    EASE_FOR_MS = 2500.0,
+}
 
 -- ---- pure helpers / driving rules --------------------------------------------------------------------------
 local function clamp(v: number, lo: number, hi: number): number
@@ -174,6 +219,7 @@ local cfg = {
     glass_alpha = (function() local v = vise.storage.get("glass_alpha"); return if is_finite(v) then clamp(v, 0.55, 0.98) else 0.80 end)(),
     gps_curves = load_bool("gps_curves", true), -- Real GPS road curve in 3D mini-widget
     minimap_dots = load_bool("minimap_dots", false), -- Real radar car blips on GTA minimap
+    heli_alt = load_num("heli_alt", 80, 30, 350), -- Helicopter cruise altitude above target (m)
 }
 
 local function save_cfg()
@@ -202,6 +248,7 @@ local function save_cfg()
     vise.storage.set("glass_alpha", cfg.glass_alpha)
     vise.storage.set("gps_curves", cfg.gps_curves)
     vise.storage.set("minimap_dots", cfg.minimap_dots)
+    vise.storage.set("heli_alt", cfg.heli_alt)
 end
 
 -- ---- Coil FSD-style toast notification (emitted to fsd-radar.asi when enabled) -----------------------------
@@ -310,10 +357,23 @@ local function vk_just_pressed(vk: number): boolean
     return is_down and not was_down
 end
 
--- Returns 1 = car/quad, 2 = motorcycle, 3 = boat/jetski, 0 = other (aircraft, bicycles, trains)
+-- Returns 1 = car/quad, 2 = motorcycle, 3 = boat/jetski, 4 = heli, 5 = plane, 0 = other (bicycles, trains)
 local function kind_of(me: string, veh: string): number
     local ok_m, model_u64 = try_call("ENTITY::GET_ENTITY_MODEL", "h->u64", veh)
     if ok_m and type(model_u64) == "string" and #model_u64 > 2 then
+        -- Check aircraft & trains first (adapted from EraSoftware/AutoDriveUnlocked, MIT).
+        local ok_he, is_heli = try_call("VEHICLE::IS_THIS_MODEL_A_HELI", "u64->b", model_u64)
+        if ok_he and is_heli == true then
+            return 4
+        end
+        local ok_pl, is_plane = try_call("VEHICLE::IS_THIS_MODEL_A_PLANE", "u64->b", model_u64)
+        if ok_pl and is_plane == true then
+            return 5
+        end
+        local ok_tr, is_train = try_call("VEHICLE::IS_THIS_MODEL_A_TRAIN", "u64->b", model_u64)
+        if ok_tr and is_train == true then
+            return 0
+        end
         local ok_boat, is_boat = try_call("VEHICLE::IS_THIS_MODEL_A_BOAT", "u64->b", model_u64)
         if ok_boat and is_boat == true then
             return 3
@@ -372,6 +432,57 @@ local state = {
     hold_low_since_ms = -1.0,
     hold_used_onc = false,
     stuck_reissue_cd_ms = 0.0,
+    -- v2.0.0 air, boat, stuck.Watch, and ease-decel state
+    alt_m = 0.0,
+    hdg_deg = 0.0,
+    wp_active = false,
+    air_landing = false,
+    air_land_stage = 0,
+    air_land_started_ms = 0.0,
+    boat_x_hold_ms = 0.0,
+    boat_find_water = false,
+    water_buf = buffer.create(4),
+    prev_road_cap = -1.0,
+    ease_drop_until_ms = 0.0,
+    stuck = {
+        x = 0.0,
+        y = 0.0,
+        hdg = 0.0,
+        last_s = 0.0,
+        turned_s = -1e9,
+        waited = 0.0,
+        nowhere = 0.0,
+        queued = 0.0,
+        step = 0,
+        known = false,
+        began = true,
+    },
+    skip = {
+        on = false,
+        phase = "idle",
+        since_ms = 0.0,
+        next_look_ms = 0.0,
+        veh = nil :: string?,
+        ped = nil :: string?,
+        kind = 0,
+        from_x = 0.0,
+        from_y = 0.0,
+        from_z = 0.0,
+        from_hdg = 0.0,
+        tgt_x = 0.0,
+        tgt_y = 0.0,
+        tgt_z = 0.0,
+        travel_hdg = 0.0,
+        trip_s = 0.0,
+        faded = false,
+        focused = false,
+        scene = false,
+        moved = false,
+        have_water = false,
+        wx = 0.0,
+        wy = 0.0,
+        wz = 0.0,
+    },
 }
 
 local function emit_toast(title: string, sub: string, color_id: string?, duration_ms: number?, force: boolean?)
@@ -494,7 +605,7 @@ end
 
 local function ap_road_cap_for(veh: string?, mode: number): number?
     local mult = AP_MODE_LIMIT_MULT[mode]
-    if mult == nil or state.kind == 3 then
+    if mult == nil or state.kind >= 3 then
         return nil
     end
     local base = 20.0 -- 45 mph fallback when road segment limit is unavailable
@@ -506,6 +617,11 @@ local function ap_road_cap_for(veh: string?, mode: number): number?
 end
 
 local function ap_live_pace(veh: string?, mode: number): number
+    if state.kind == 4 then
+        return V2.HELI_SPEEDS[mode] or 44.4
+    elseif state.kind == 5 then
+        return V2.PLANE_SPEEDS[mode] or 83.3
+    end
     local pace = AP_MODE_SPEEDS[mode] or 35.0
     if state.kind ~= 3 then
         local cap = ap_road_cap_for(veh, mode)
@@ -517,6 +633,266 @@ local function ap_live_pace(veh: string?, mode: number): number
         return AP_SLOW_ZONE_SPEED
     end
     return pace
+end
+
+-- v2.0.0 helper methods attached to V2 (adapted from Polaris / EraSoftware/AutoDriveUnlocked, MIT).
+V2.mode_label = function(kind: number, mode: number): string
+    if kind == 3 then
+        return "Boat mode"
+    elseif kind == 4 then
+        return V2.MODE_NAMES_HELI[mode] or "Heli mode"
+    elseif kind == 5 then
+        return V2.MODE_NAMES_PLANE[mode] or "Plane mode"
+    end
+    return AP_MODE_NAMES[mode] or "Street (limit)"
+end
+
+V2.angle_diff = function(a: number, b: number): number
+    local d = (a - b) % (math.pi * 2.0)
+    if d > math.pi then
+        d -= math.pi * 2.0
+    end
+    return d
+end
+
+V2.heading_deg = function(veh: string): number
+    local ok_h, h = try_call("ENTITY::GET_ENTITY_HEADING", "h->f32", veh)
+    if ok_h and is_finite(h) then
+        -- GTA VI 1.0.2.1 ABI returns heading in radians (see vehicle_helpers.luau).
+        return ((math.deg(h) % 360.0) + 360.0) % 360.0
+    end
+    local ok_f, fx, fy = try_call("ENTITY::GET_ENTITY_FORWARD_VECTOR", "h->v3", veh)
+    if ok_f and is_finite(fx) and is_finite(fy) and (fx * fx + fy * fy) > 1e-4 then
+        return (math.deg(math.atan2(-fx, fy)) + 360.0) % 360.0
+    end
+    return 0.0
+end
+
+V2.height_agl = function(veh: string, pz: number, px: number?, py: number?): number
+    local ok_agl, agl = try_call("ENTITY::GET_ENTITY_HEIGHT_ABOVE_GROUND", "h,b->f32", veh, true)
+    if ok_agl and is_finite(agl) and agl >= -5.0 and agl < 15000.0 then
+        return math.max(0.0, agl)
+    end
+    if px ~= nil and py ~= nil then
+        local ok_hz, gz = try_call("PATH::GET_APPROX_HEIGHT_FOR_POINT", "f32,f32->f32", px, py)
+        if ok_hz and is_finite(gz) and gz > -200.0 and gz < 3000.0 then
+            return math.max(0.0, pz - gz)
+        end
+    end
+    return math.max(0.0, pz)
+end
+
+V2.water_at = function(x: number, y: number, fallback_z: number): (boolean, number)
+    if missing["WATER::GET_WATER_HEIGHT_NO_WAVES"] then
+        return false, 0.0
+    end
+    local ok_hz, gz = try_call("PATH::GET_APPROX_HEIGHT_FOR_POINT", "f32,f32->f32", x, y)
+    local known = ok_hz and is_finite(gz) and gz > -200.0 and gz < 3000.0
+    local probe_z = (if known then gz else fallback_z) + 40.0
+    local st: any = state
+    buffer.writef32(st.water_buf, 0, -9999.0)
+    local ok_w, has_w = try_call("WATER::GET_WATER_HEIGHT_NO_WAVES", "v3,buf->b", x, y, probe_z, st.water_buf)
+    if not ok_w or has_w ~= true then
+        return false, 0.0
+    end
+    local water_z = buffer.readf32(st.water_buf, 0)
+    if not is_finite(water_z) or water_z < -200.0 or water_z > 2000.0 then
+        return false, 0.0
+    end
+    if known and gz > water_z + 0.5 then
+        return false, 0.0
+    end
+    return true, water_z
+end
+
+V2.open_water = function(x: number, y: number, fallback_z: number): (boolean, number)
+    local ok0, wz = V2.water_at(x, y, fallback_z)
+    if not ok0 then
+        return false, 0.0
+    end
+    local off = V2.WATER_OPEN_OFFSET
+    if not V2.water_at(x + off, y, fallback_z)
+        or not V2.water_at(x - off, y, fallback_z)
+        or not V2.water_at(x, y + off, fallback_z)
+        or not V2.water_at(x, y - off, fallback_z)
+    then
+        return false, 0.0
+    end
+    return true, wz
+end
+
+V2.water_near = function(x: number, y: number, fallback_z: number): (boolean, number, number, number)
+    if missing["WATER::GET_WATER_HEIGHT_NO_WAVES"] then
+        return false, x, y, fallback_z
+    end
+    local ok0, z0 = V2.open_water(x, y, fallback_z)
+    if ok0 then
+        return true, x, y, z0
+    end
+    local step = (math.pi * 2.0) / V2.WATER_DIRS
+    for _, radius in ipairs(V2.WATER_RADII) do
+        for i = 0, V2.WATER_DIRS - 1 do
+            local ang = i * step
+            local cx = x + radius * math.cos(ang)
+            local cy = y + radius * math.sin(ang)
+            local ok_c, cz = V2.open_water(cx, cy, fallback_z)
+            if ok_c then
+                return true, cx, cy, cz
+            end
+        end
+    end
+    return false, x, y, fallback_z
+end
+
+V2.stuck_reset = function(x: number, y: number, hdg_rad: number, began: boolean?)
+    local sw = (state :: any).stuck
+    sw.x = x
+    sw.y = y
+    sw.hdg = hdg_rad
+    sw.last_s = now_ms / 1000.0
+    sw.turned_s = -1e9
+    sw.waited = 0.0
+    sw.nowhere = 0.0
+    sw.queued = 0.0
+    sw.step = 0
+    sw.known = true
+    sw.began = if began == nil then true else began
+end
+
+-- Adapted from ADU stuck.h Watch::look (MIT): returns "nothing" | "again" | "backup" | "giveup".
+V2.stuck_look = function(x: number, y: number, hdg_rad: number, speed: number, driver: string, calm: boolean, t: any): string
+    local sw = (state :: any).stuck
+    local now_s = now_ms / 1000.0
+    if not sw.known then
+        V2.stuck_reset(x, y, hdg_rad, true)
+    end
+    local dt_s = clamp(now_s - sw.last_s, 0.0, 2.0)
+    sw.last_s = now_s
+    local moved = math.sqrt((x - sw.x) * (x - sw.x) + (y - sw.y) * (y - sw.y))
+    if moved > V2.STUCK_SOMEWHERE or (speed > V2.STUCK_MOVES and sw.step == 0) then
+        V2.stuck_reset(x, y, hdg_rad, false)
+        return "nothing"
+    end
+    if math.abs(V2.angle_diff(hdg_rad, sw.hdg)) > V2.STUCK_TURNS then
+        sw.hdg = hdg_rad
+        sw.turned_s = now_s
+    end
+    local waits = (driver == "waits")
+    if calm and (waits or (driver == "idles" and sw.step > 0 and not sw.began)) and sw.waited < V2.STUCK_PATIENCE then
+        sw.waited += dt_s
+    else
+        sw.nowhere += dt_s
+        if waits and not calm then
+            sw.queued += dt_s
+        end
+    end
+    local over = if waits and not calm
+        then (sw.nowhere - math.max(V2.STUCK_QUEUE, t.give_up))
+        else (sw.nowhere - sw.queued - t.give_up)
+    if over > 0.0 and (speed < V2.STUCK_STANDS or over > V2.STUCK_BACK_AND_FORTH) then
+        return "giveup"
+    end
+    if speed >= V2.STUCK_STANDS or (now_s - sw.turned_s) < V2.STUCK_TURNS_FOR then
+        return "nothing"
+    end
+    local due = if sw.step == 0 then (if sw.began then t.first else t.again)
+        elseif sw.step == 1 then t.back_up
+        elseif sw.step == 2 then t.back_up_again
+        else math.huge
+    if sw.step >= 3 or sw.nowhere < due then
+        return "nothing"
+    end
+    local step_prev = sw.step
+    sw.step += 1
+    return if step_prev == 0 then "again" else "backup"
+end
+
+-- Pure Luau port of ADU gps_line.h::forBends (MIT) over ego-local fsd:gps polyline pts.
+V2.bend_speed_limit = function(pts: any, kind: number): number
+    if type(pts) ~= "table" or #pts < 6 then
+        return math.huge
+    end
+    local n = #pts
+    local xs: { number } = table.create(n)
+    local ys: { number } = table.create(n)
+    local ds: { number } = table.create(n)
+    local acc = 0.0
+    for i = 1, n do
+        local p = pts[i]
+        if type(p) ~= "table" then
+            return math.huge
+        end
+        local fx = tonumber(p[1]) or 0.0
+        local ly = tonumber(p[2]) or 0.0
+        xs[i] = fx
+        ys[i] = ly
+        if i > 1 then
+            acc += math.sqrt((fx - xs[i - 1]) * (fx - xs[i - 1]) + (ly - ys[i - 1]) * (ly - ys[i - 1]))
+        end
+        ds[i] = acc
+    end
+    if acc < 15.0 then
+        return math.huge
+    end
+    local avg_step = acc / (n - 1)
+    if avg_step < 0.5 then
+        return math.huge
+    end
+    local grip = if kind == 2 then V2.BEND_GRIP_BIKE else V2.BEND_GRIP_CAR
+    local limit = math.huge
+    for i = 3, n - 2 do
+        local dist_i = ds[i]
+        if dist_i > 85.0 then
+            break
+        end
+        for _, reach in ipairs(V2.BEND_REACHES) do
+            if i <= reach or i + reach > n then
+                break
+            end
+            local inx, iny = xs[i] - xs[i - reach], ys[i] - ys[i - reach]
+            local outx, outy = xs[i + reach] - xs[i], ys[i + reach] - ys[i]
+            local lin = math.sqrt(inx * inx + iny * iny)
+            local lout = math.sqrt(outx * outx + outy * outy)
+            if lin >= 2.0 and lout >= 2.0 then
+                local cross = inx * outy - iny * outx
+                local dot = inx * outx + iny * outy
+                local metres = math.max(reach * avg_step, 4.0)
+                local angle = math.abs(math.atan2(cross, dot)) - (2.0 * V2.BEND_CUTS) / metres
+                if angle > 0.02 then
+                    local v_bend = math.sqrt((grip * metres) / angle)
+                    local room = math.max(0.0, dist_i - V2.BEND_BEFORE)
+                    local v_allow = math.sqrt(v_bend * v_bend + 2.0 * (0.7 * grip) * room)
+                    if v_allow < limit then
+                        limit = v_allow
+                    end
+                end
+            end
+        end
+    end
+    return limit
+end
+
+-- Helper: wrong-way penalty (+25 m) when projecting onto a self-crossing/loop route (ADU gps_line.h, MIT).
+V2.route_wrong_way_pen = function(slot: number, idx: number, raw_count: number, fx: number, fy: number): number
+    local i0 = math.max(0, idx - 1)
+    local i1 = math.min(raw_count - 1, idx + 1)
+    if i1 <= i0 then
+        return 0.0
+    end
+    local ok0, x0, y0 = read_gps_slot_point(slot, i0)
+    local ok1, x1, y1 = read_gps_slot_point(slot, i1)
+    if not ok0 or not ok1 then
+        return 0.0
+    end
+    local wx, wy = x1 - x0, y1 - y0
+    local wl = math.sqrt(wx * wx + wy * wy)
+    if wl < 0.1 then
+        return 0.0
+    end
+    if (fx * wx + fy * wy) <= 0.35 * wl then
+        return 25.0 * 25.0
+    end
+    return 0.0
 end
 
 -- Automatic GPS-based turn signals for Cruise / Fast / Race ONLY (Street uses the game's own).
@@ -1079,12 +1455,17 @@ local function get_upcoming_gps_turn(veh: string, speed: number, min_angle_deg: 
     end
 
     local coarse_step = if raw_count > 120 then 8 elseif raw_count > 60 then 4 else 1
+    local ok_fw, fw_x, fw_y = try_call("ENTITY::GET_ENTITY_FORWARD_VECTOR", "h->v3", veh)
+    local has_fw = ok_fw and is_finite(fw_x) and is_finite(fw_y) and (fw_x * fw_x + fw_y * fw_y) > 0.01
     local approx_idx = 0
     local approx_d2 = math.huge
     for i = 0, raw_count - 1, coarse_step do
         local ok_pt, rx, ry = read_gps_slot_point(slot_found, i)
         if ok_pt then
             local d2 = (rx - px) * (rx - px) + (ry - py) * (ry - py)
+            if has_fw then
+                d2 += V2.route_wrong_way_pen(slot_found, i, raw_count, fw_x, fw_y)
+            end
             if d2 < approx_d2 then
                 approx_d2 = d2
                 approx_idx = i
@@ -1097,6 +1478,9 @@ local function get_upcoming_gps_turn(veh: string, speed: number, min_angle_deg: 
         local ok_pt, rx, ry = read_gps_slot_point(slot_found, i)
         if ok_pt then
             local d2 = (rx - px) * (rx - px) + (ry - py) * (ry - py)
+            if has_fw then
+                d2 += V2.route_wrong_way_pen(slot_found, i, raw_count, fw_x, fw_y)
+            end
             if d2 < best_d2 then
                 best_d2 = d2
                 i_near = i
@@ -1203,7 +1587,7 @@ local function issue_autopilot_to_coord(veh: string, dx: number, dy: number, dz:
 end
 
 local function apply_overtake_style(me: string, veh: string, overtaking: boolean)
-    if not ap_using_gps or state.kind == 3 then
+    if not ap_using_gps or state.kind >= 3 then
         ap_overtake_style_applied = overtaking
         return
     end
@@ -1652,7 +2036,7 @@ local function stop_corner_push(me: string?, veh: string?, reason: string?)
 end
 
 local function update_corner_push(me: string, veh: string, speed: number): boolean
-    if not radar_fresh() or not ap_using_gps or state.kind == 3 or ap_parking or not cfg.on then
+    if not radar_fresh() or not ap_using_gps or state.kind >= 3 or ap_parking or not cfg.on then
         stop_corner_push(me, veh, nil)
         return false
     end
@@ -1760,7 +2144,7 @@ local function cached_near_gps_turn(veh: string, speed: number): (number, number
 end
 
 local function update_smart_overtake(me: string, veh: string, _wheel_speed: number): number
-    if not radar_fresh() or not ap_using_gps or state.kind == 3 or ap_parking or ap_slow_zone then
+    if not radar_fresh() or not ap_using_gps or state.kind >= 3 or ap_parking or ap_slow_zone then
         stop_overtake(me, veh, nil)
         return 0.0
     end
@@ -2168,6 +2552,8 @@ local function reset_ap_tracking(car_x: number, car_y: number, wp_x: number, wp_
     ap_progress_at_ms = 0.0
     ap_still_since_ms = -1.0
     ap_slow_zone = false
+    local hdg_r = if state.car ~= nil then math.rad(V2.heading_deg(state.car)) else 0.0
+    V2.stuck_reset(car_x, car_y, hdg_r, true)
 end
 
 
@@ -2247,6 +2633,17 @@ local function reset_ap_state()
     st.gps_pending_since_ms = -1.0
     st.stuck_reissue_cd_ms = 0.0
     st.ui_braking = false
+    st.air_landing = false
+    st.air_land_started_ms = 0.0
+    st.boat_find_water = false
+    st.prev_road_cap = -1.0
+    st.ease_drop_until_ms = 0.0
+    st.stuck.known = false
+    st.stuck.nowhere = 0.0
+    st.stuck.waited = 0.0
+    st.stuck.queued = 0.0
+    st.stuck.step = 0
+    st.stuck.began = true
 end
 
 local function remaining_route_dist(px: number, py: number, pz: number): (number, boolean)
@@ -2322,6 +2719,85 @@ local function give_drive_task(me: string, veh: string, dest_x: number, dest_y: 
             tostring(ok_bm)
         ))
         return ok_bm
+    end
+
+    if state.kind == 4 then
+        try_call("VEHICLE::SET_VEHICLE_ENGINE_ON", "h,b,b,b->", veh, true, true, false)
+        local halt = clamp(tonumber(cfg.heli_alt) or V2.HELI_CRUISE_ALT, 30.0, 350.0)
+        local ok_hm = try_call(
+            "TASK::TASK_HELI_MISSION",
+            "h,h,h,h,v3,i32,f32,f32,f32,i32,f32,i32,v3,v3->",
+            me,
+            veh,
+            ZERO_HANDLE,
+            ZERO_HANDLE,
+            dest_x,
+            dest_y,
+            dest_z + halt,
+            V2.MISSION_GOTO,
+            pace,
+            20.0,
+            -1.0,
+            math.floor(halt),
+            halt,
+            0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+        )
+        ap_using_gps = ok_hm
+        vise.log(string.format(
+            "fsd: heli_mission -> (%.1f, %.1f, %.1f) src=%s pace=%.1f alt=+%.0fm ok=%s",
+            dest_x,
+            dest_y,
+            dest_z + halt,
+            dest_src or "reissue",
+            pace,
+            halt,
+            tostring(ok_hm)
+        ))
+        return ok_hm
+    end
+
+    if state.kind == 5 then
+        try_call("VEHICLE::SET_VEHICLE_ENGINE_ON", "h,b,b,b->", veh, true, true, false)
+        local ok_pm = try_call(
+            "TASK::TASK_PLANE_MISSION",
+            "h,h,h,h,v3,i32,f32,f32,f32,i32,v3,v3->",
+            me,
+            veh,
+            ZERO_HANDLE,
+            ZERO_HANDLE,
+            dest_x,
+            dest_y,
+            dest_z + V2.PLANE_CRUISE_ALT,
+            V2.MISSION_GOTO,
+            pace,
+            50.0,
+            -1.0,
+            300,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+        )
+        ap_using_gps = ok_pm
+        vise.log(string.format(
+            "fsd: plane_mission -> (%.1f, %.1f, %.1f) src=%s pace=%.1f alt=+%.0fm ok=%s",
+            dest_x,
+            dest_y,
+            dest_z + V2.PLANE_CRUISE_ALT,
+            dest_src or "reissue",
+            pace,
+            V2.PLANE_CRUISE_ALT,
+            tostring(ok_pm)
+        ))
+        return ok_pm
     end
 
     if use_gps then
@@ -2466,12 +2942,17 @@ detect_gps_turn = function(veh: string, speed: number): (number, number)
     end
 
     local coarse_step = if raw_count > 120 then 8 elseif raw_count > 60 then 4 else 1
+    local ok_fw, fw_x, fw_y = try_call("ENTITY::GET_ENTITY_FORWARD_VECTOR", "h->v3", veh)
+    local has_fw = ok_fw and is_finite(fw_x) and is_finite(fw_y) and (fw_x * fw_x + fw_y * fw_y) > 0.01
     local approx_idx = 0
     local approx_d2 = math.huge
     for i = 0, raw_count - 1, coarse_step do
         local ok_pt, rx, ry = read_gps_slot_point(slot_found, i)
         if ok_pt then
             local d2 = (rx - px) * (rx - px) + (ry - py) * (ry - py)
+            if has_fw then
+                d2 += V2.route_wrong_way_pen(slot_found, i, raw_count, fw_x, fw_y)
+            end
             if d2 < approx_d2 then
                 approx_d2 = d2
                 approx_idx = i
@@ -2484,6 +2965,9 @@ detect_gps_turn = function(veh: string, speed: number): (number, number)
         local ok_pt, rx, ry = read_gps_slot_point(slot_found, i)
         if ok_pt then
             local d2 = (rx - px) * (rx - px) + (ry - py) * (ry - py)
+            if has_fw then
+                d2 += V2.route_wrong_way_pen(slot_found, i, raw_count, fw_x, fw_y)
+            end
             if d2 < best_d2 then
                 best_d2 = d2
                 i_near_raw = i
@@ -2633,10 +3117,12 @@ local function drive(dt: number)
             ui_last_dest_left_m = -1.0
         else
             local labels = {
-                [0] = "vehicle: not a car, motorbike, or boat; left to the game",
+                [0] = "vehicle: not a car, motorbike, boat, heli, or plane; left to the game",
                 [1] = "vehicle: a car/quad",
                 [2] = "vehicle: a motorbike",
                 [3] = "vehicle: a boat/jetski",
+                [4] = "vehicle: a helicopter",
+                [5] = "vehicle: a plane",
             }
             vise.log("fsd: " .. (labels[state.kind] or "vehicle: unknown"))
         end
@@ -2670,7 +3156,7 @@ local function drive(dt: number)
         ap_pace_changed = false
         local st_any: any = state
 
-        -- Block unsupported vehicles (aircraft, bicycles, trains) from starting FSD.
+        -- Block unsupported vehicles (bicycles, trains, unknown) from starting FSD.
         if veh ~= nil and next_mode ~= 0 and state.kind == 0 then
             next_mode = 0
             say = "Autodrive: unsupported vehicle"
@@ -2684,32 +3170,57 @@ local function drive(dt: number)
                     local car_x = if ok_pos and is_finite(cx) then cx else wx
                     local car_y = if ok_pos and is_finite(cy) then cy else wy
                     local car_z = if ok_pos and is_finite(cz) then cz else wz
-                    local dx, dy, dz = wx, wy, wz
-                    if state.kind ~= 3 then
-                        dx, dy, dz = snap_to_road(wx, wy, wz, car_z)
-                    end
-                    ap_wp_x, ap_wp_y, ap_wp_z = wx, wy, wz
-                    ap_dest_x, ap_dest_y, ap_dest_z = dx, dy, dz
-                    ap_gps_slot = dest_slot
-                    ap_parking = false
-                    ap_park_force_stop = false
-                    reset_ap_tracking(car_x, car_y, wx, wy, dx, dy)
-                    local want_gps = (state.kind ~= 3) and has_any_gps_route()
-                    local ok_task = give_drive_task(me, veh, dx, dy, dz, ap_speed_mode, want_gps, dest_src)
-                    if ok_task then
-                        st_any.gps_pending_since_ms = -1.0
-                        ap_check_at = now_ms + 1000.0
-                        if say ~= nil then
-                            say = "Autodrive: " .. (if state.kind == 3 then "Boat mode" else AP_MODE_NAMES[ap_speed_mode]) .. " (brake to take over)"
-                        end
-                    elseif gps_event_fresh() and st_any.gps.pending == true then
-                        -- Slot 0 still computing: hold brief pending retry (up to 1.5 s) instead of getting stuck.
-                        st_any.gps_pending_since_ms = now_ms
-                        say = "Autodrive: waiting for GPS route"
-                    else
-                        reset_ap_state()
+                    if state.kind == 5 and V2.height_agl(veh, car_z, car_x, car_y) < V2.PLANE_MIN_AIRBORNE_M then
                         next_mode = 0
-                        say = "Autodrive: GPS route unavailable"
+                        say = "Take off first, then start auto-drive"
+                    else
+                        local dx, dy, dz = wx, wy, wz
+                        local boat_missing_water = false
+                        if state.kind == 1 or state.kind == 2 then
+                            dx, dy, dz = snap_to_road(wx, wy, wz, car_z)
+                        elseif state.kind == 3 then
+                            local ok_w, sx, sy, sz = V2.water_near(wx, wy, car_z)
+                            if ok_w then
+                                dx, dy, dz = sx, sy, sz
+                            else
+                                dz = car_z
+                                boat_missing_water = true
+                            end
+                        else
+                            local ok_hz, gz = try_call("PATH::GET_APPROX_HEIGHT_FOR_POINT", "f32,f32->f32", wx, wy)
+                            if ok_hz and is_finite(gz) and gz > -200.0 and gz < 3000.0 then
+                                dz = gz
+                            end
+                        end
+                        ap_wp_x, ap_wp_y, ap_wp_z = wx, wy, wz
+                        ap_dest_x, ap_dest_y, ap_dest_z = dx, dy, dz
+                        ap_gps_slot = dest_slot
+                        ap_parking = false
+                        ap_park_force_stop = false
+                        st_any.air_landing = false
+                        st_any.boat_find_water = boat_missing_water
+                        reset_ap_tracking(car_x, car_y, wx, wy, dx, dy)
+                        local want_gps = (state.kind == 1 or state.kind == 2) and has_any_gps_route()
+                        local ok_task = give_drive_task(me, veh, dx, dy, dz, ap_speed_mode, want_gps, dest_src)
+                        if ok_task then
+                            st_any.gps_pending_since_ms = -1.0
+                            ap_check_at = now_ms + 1000.0
+                            if say ~= nil then
+                                say = "Autodrive: " .. V2.mode_label(state.kind, ap_speed_mode) .. " (brake to take over)"
+                            end
+                        elseif want_gps == false and state.kind >= 4 then
+                            reset_ap_state()
+                            next_mode = 0
+                            say = "Autodrive: air autopilot unavailable on this build"
+                        elseif gps_event_fresh() and st_any.gps.pending == true then
+                            -- Slot 0 still computing: hold brief pending retry (up to 1.5 s) instead of getting stuck.
+                            st_any.gps_pending_since_ms = now_ms
+                            say = "Autodrive: waiting for GPS route"
+                        else
+                            reset_ap_state()
+                            next_mode = 0
+                            say = "Autodrive: GPS route unavailable"
+                        end
                     end
                 else
                     next_mode = 0
@@ -2731,20 +3242,36 @@ local function drive(dt: number)
                 local car_y = if ok_pos and is_finite(cy) then cy else wy
                 local car_z = if ok_pos and is_finite(cz) then cz else wz
                 local dx, dy, dz = wx, wy, wz
-                if state.kind ~= 3 then
+                local boat_missing_water = false
+                if state.kind == 1 or state.kind == 2 then
                     dx, dy, dz = snap_to_road(wx, wy, wz, car_z)
+                elseif state.kind == 3 then
+                    local ok_w, sx, sy, sz = V2.water_near(wx, wy, car_z)
+                    if ok_w then
+                        dx, dy, dz = sx, sy, sz
+                    else
+                        dz = car_z
+                        boat_missing_water = true
+                    end
+                else
+                    local ok_hz, gz = try_call("PATH::GET_APPROX_HEIGHT_FOR_POINT", "f32,f32->f32", wx, wy)
+                    if ok_hz and is_finite(gz) and gz > -200.0 and gz < 3000.0 then
+                        dz = gz
+                    end
                 end
                 ap_wp_x, ap_wp_y, ap_wp_z = wx, wy, wz
                 ap_dest_x, ap_dest_y, ap_dest_z = dx, dy, dz
                 ap_gps_slot = dest_slot
                 ap_parking = false
                 ap_park_force_stop = false
+                st_any.air_landing = false
+                st_any.boat_find_water = boat_missing_water
                 reset_ap_tracking(car_x, car_y, wx, wy, dx, dy)
-                local want_gps = (state.kind ~= 3) and has_any_gps_route()
+                local want_gps = (state.kind == 1 or state.kind == 2) and has_any_gps_route()
                 local ok_task = give_drive_task(me, veh, dx, dy, dz, ap_speed_mode, want_gps, dest_src)
                 if ok_task then
                     ap_check_at = now_ms + 1000.0
-                    vise.log("fsd: mode switch restart -> " .. (if state.kind == 3 then "Boat mode" else AP_MODE_NAMES[ap_speed_mode]))
+                    vise.log("fsd: mode switch restart -> " .. V2.mode_label(state.kind, ap_speed_mode))
                 elseif gps_event_fresh() and st_any.gps.pending == true then
                     st_any.gps_pending_since_ms = now_ms
                 else
@@ -2764,7 +3291,7 @@ local function drive(dt: number)
         end
 
         -- Pending Slot 0 grace retry (resolves brief pending route right after placing a waypoint).
-        if next_mode == 2 and veh ~= nil and st_any.gps_pending_since_ms >= 0.0 and not ap_using_gps and state.kind ~= 3 then
+        if next_mode == 2 and veh ~= nil and st_any.gps_pending_since_ms >= 0.0 and not ap_using_gps and (state.kind == 1 or state.kind == 2) then
             if has_any_gps_route() and ap_dest_x ~= nil and ap_dest_y ~= nil and ap_dest_z ~= nil then
                 local ok_retry = give_drive_task(me, veh, ap_dest_x, ap_dest_y, ap_dest_z, ap_speed_mode, true, "pending_ready")
                 if ok_retry then
@@ -2793,14 +3320,30 @@ local function drive(dt: number)
                             stop_corner_push(me, veh, nil)
                             stop_overtake(me, veh, nil)
                             local dx, dy, dz = wx, wy, wz
-                            if state.kind ~= 3 then
+                            local boat_missing_water = false
+                            if state.kind == 1 or state.kind == 2 then
                                 dx, dy, dz = snap_to_road(wx, wy, wz, pz)
+                            elseif state.kind == 3 then
+                                local ok_w, sx, sy, sz = V2.water_near(wx, wy, pz)
+                                if ok_w then
+                                    dx, dy, dz = sx, sy, sz
+                                else
+                                    dz = pz
+                                    boat_missing_water = true
+                                end
+                            else
+                                local ok_hz, gz = try_call("PATH::GET_APPROX_HEIGHT_FOR_POINT", "f32,f32->f32", wx, wy)
+                                if ok_hz and is_finite(gz) and gz > -200.0 and gz < 3000.0 then
+                                    dz = gz
+                                end
                             end
                             ap_wp_x, ap_wp_y, ap_wp_z = wx, wy, wz
                             ap_dest_x, ap_dest_y, ap_dest_z = dx, dy, dz
                             ap_gps_slot = dest_slot
+                            st_any.air_landing = false
+                            st_any.boat_find_water = boat_missing_water
                             reset_ap_tracking(px, py, wx, wy, dx, dy)
-                            local want_gps = (state.kind ~= 3) and has_any_gps_route()
+                            local want_gps = (state.kind == 1 or state.kind == 2) and has_any_gps_route()
                             give_drive_task(me, veh, dx, dy, dz, ap_speed_mode, want_gps, dest_src)
                             notify("Autodrive: new destination", 1800)
                         end
@@ -2808,16 +3351,93 @@ local function drive(dt: number)
 
                     if ap_wp_x ~= nil and ap_wp_y ~= nil and ap_wp_z ~= nil then
                         local left, z_ok = remaining_route_dist(px, py, pz)
+                        if state.kind >= 3 then
+                            local tx = ap_dest_x or ap_wp_x
+                            local ty = ap_dest_y or ap_wp_y
+                            left = flat_dist(px, py, tx, ty)
+                            z_ok = true
+                        end
+
+                        -- Boat retry openWater/waterNear once closer than 900 m (distant water may not be loaded initially).
+                        if state.kind == 3 and st_any.boat_find_water and left < V2.WATER_FIND_DIST then
+                            local ok_w, sx, sy, sz = V2.water_near(ap_wp_x, ap_wp_y, pz)
+                            if ok_w then
+                                st_any.boat_find_water = false
+                                ap_dest_x, ap_dest_y, ap_dest_z = sx, sy, sz
+                                give_drive_task(me, veh, sx, sy, sz, ap_speed_mode, false, "water_snap")
+                            elseif missing["WATER::GET_WATER_HEIGHT_NO_WAVES"] then
+                                st_any.boat_find_water = false
+                            end
+                        end
 
                         -- Boats: stop smoothly on arrival (no car parking mission=5).
-                        if state.kind == 3 and left <= AP_BOAT_ARRIVE_DIST and z_ok then
+                        if state.kind == 3 and left <= AP_BOAT_ARRIVE_DIST then
                             stop_corner_push(me, veh, nil)
                             stop_overtake(me, veh, nil)
                             ap_parking = true
                             ap_park_started_at = now_ms
                             try_call("TASK::CLEAR_PED_TASKS", "h,b->", me, true)
-                            vise.log(string.format("fsd: Autodrive: stopping (%.0f m)", left))
-                        elseif state.kind ~= 3 and left <= PARK_TRIGGER_DIST and z_ok then
+                            vise.log(string.format("fsd: Autodrive: boat stopping (%.0f m)", left))
+                        -- Helicopters: descend cleanly via MISSION_GOTO (4) to ~40 m AGL, then hand controls back.
+                        -- (MISSION_LAND = 20 loops at 16-24 m AGL on both open ground and helipads in 1.0.2.1.)
+                        elseif state.kind == 4 and left <= V2.HELI_ARRIVE_DIST then
+                            local lx = ap_dest_x or ap_wp_x
+                            local ly = ap_dest_y or ap_wp_y
+                            local lz = ap_dest_z or ap_wp_z
+                            local ok_cp, cpx, cpy, cpz = try_call("ENTITY::GET_ENTITY_COORDS", "h,b->v3", veh, true)
+                            local cur_agl = if ok_cp and is_finite(cpz) then V2.height_agl(veh, cpz, cpx, cpy) else 50.0
+                            if cur_agl <= 40.0 then
+                                reset_ap_state()
+                                try_call("TASK::CLEAR_PED_TASKS", "h,b->", me, true)
+                                next_mode = 0
+                                say = if cfg.language == "es" then "En destino — aterriza tú" else "At destination — land manually"
+                                vise.log(string.format("fsd: Autodrive: heli arrived hover handoff (dist=%.0fm agl=%.1fm)", left, cur_agl))
+                            else
+                                ap_parking = true
+                                st_any.air_landing = true
+                                st_any.air_land_started_ms = now_ms
+                                local ok_ld = try_call(
+                                    "TASK::TASK_HELI_MISSION",
+                                    "h,h,h,h,v3,i32,f32,f32,f32,i32,f32,i32,v3,v3->",
+                                    me,
+                                    veh,
+                                    ZERO_HANDLE,
+                                    ZERO_HANDLE,
+                                    lx,
+                                    ly,
+                                    lz + 35.0,
+                                    V2.MISSION_GOTO,
+                                    12.0,
+                                    20.0,
+                                    -1.0,
+                                    0,
+                                    0.0,
+                                    0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0
+                                )
+                                if ok_ld then
+                                    vise.log(string.format("fsd: Autodrive: heli descend (dist=%.0fm agl=%.1fm)", left, cur_agl))
+                                    notify(if cfg.language == "es" then "Descendiendo al destino" else "Descending to destination", 2200)
+                                else
+                                    reset_ap_state()
+                                    try_call("TASK::CLEAR_PED_TASKS", "h,b->", me, true)
+                                    next_mode = 0
+                                    say = if cfg.language == "es" then "En destino — aterriza tú" else "At destination — land manually"
+                                end
+                            end
+                        -- Planes: hand controls back cleanly on arrival (250 m radius).
+                        elseif state.kind == 5 and left <= V2.PLANE_ARRIVE_DIST then
+                            reset_ap_state()
+                            try_call("TASK::CLEAR_PED_TASKS", "h,b->", me, true)
+                            next_mode = 0
+                            say = if cfg.language == "es" then "Has llegado: toma los controles" else "You're there: take the controls"
+                            vise.log(string.format("fsd: Autodrive: plane arrived (%.0f m)", left))
+                        elseif (state.kind == 1 or state.kind == 2) and left <= PARK_TRIGGER_DIST and z_ok then
                             stop_corner_push(me, veh, nil)
                             stop_overtake(me, veh, nil)
                             rt.ap_near_stop_since_ms = -1.0
@@ -2845,7 +3465,7 @@ local function drive(dt: number)
                             else
                                 vise.log("fsd: park handoff failed")
                             end
-                        elseif state.kind ~= 3 and left <= 55.0 and z_ok and spd < 0.8 and not radar_car_ahead(14.0) then
+                        elseif (state.kind == 1 or state.kind == 2) and left <= 55.0 and z_ok and spd < 0.8 and not radar_car_ahead(14.0) then
                             if rt.ap_near_stop_since_ms < 0.0 then
                                 rt.ap_near_stop_since_ms = now_ms
                             elseif (now_ms - rt.ap_near_stop_since_ms) >= 12000.0 then
@@ -2860,55 +3480,81 @@ local function drive(dt: number)
                         else
                             rt.ap_near_stop_since_ms = -1.0
                             -- Un-latch slow zone if true remaining route grows past 100 m (e.g. overpass/detour).
-                            if ap_slow_zone and left > 100.0 then
-                                ap_slow_zone = false
-                                if ap_using_gps and ap_dest_x ~= nil and ap_dest_y ~= nil and ap_dest_z ~= nil then
-                                    local want_pace = ap_live_pace(veh, ap_speed_mode)
-                                    issue_autopilot_to_coord(veh, ap_dest_x, ap_dest_y, ap_dest_z, want_pace, AP_GPS_STYLES[ap_speed_mode] or CRUISE_STYLE, AP_MODE_NO_LIMIT[ap_speed_mode])
-                                    rt.ap_last_cruise_pace = want_pace
-                                    rt.ap_cruise_sync_at_ms = now_ms + 2000.0
-                                end
-                            elseif not ap_slow_zone and left < AP_SLOW_ZONE_DIST and z_ok and AP_MODE_SPEEDS[ap_speed_mode] > AP_SLOW_ZONE_SPEED then
-                                ap_slow_zone = true
-                                if ap_using_gps and ap_dest_x ~= nil and ap_dest_y ~= nil and ap_dest_z ~= nil then
-                                    issue_autopilot_to_coord(veh, ap_dest_x, ap_dest_y, ap_dest_z, AP_SLOW_ZONE_SPEED, AP_GPS_STYLES[ap_speed_mode] or CRUISE_STYLE, AP_MODE_NO_LIMIT[ap_speed_mode])
-                                    rt.ap_last_cruise_pace = AP_SLOW_ZONE_SPEED
-                                    rt.ap_cruise_sync_at_ms = now_ms + 2000.0
+                            if (state.kind == 1 or state.kind == 2) then
+                                if ap_slow_zone and left > 100.0 then
+                                    ap_slow_zone = false
+                                    if ap_using_gps and ap_dest_x ~= nil and ap_dest_y ~= nil and ap_dest_z ~= nil then
+                                        local want_pace = ap_live_pace(veh, ap_speed_mode)
+                                        issue_autopilot_to_coord(veh, ap_dest_x, ap_dest_y, ap_dest_z, want_pace, AP_GPS_STYLES[ap_speed_mode] or CRUISE_STYLE, AP_MODE_NO_LIMIT[ap_speed_mode])
+                                        rt.ap_last_cruise_pace = want_pace
+                                        rt.ap_cruise_sync_at_ms = now_ms + 2000.0
+                                    end
+                                elseif not ap_slow_zone and left < AP_SLOW_ZONE_DIST and z_ok and AP_MODE_SPEEDS[ap_speed_mode] > AP_SLOW_ZONE_SPEED then
+                                    ap_slow_zone = true
+                                    if ap_using_gps and ap_dest_x ~= nil and ap_dest_y ~= nil and ap_dest_z ~= nil then
+                                        issue_autopilot_to_coord(veh, ap_dest_x, ap_dest_y, ap_dest_z, AP_SLOW_ZONE_SPEED, AP_GPS_STYLES[ap_speed_mode] or CRUISE_STYLE, AP_MODE_NO_LIMIT[ap_speed_mode])
+                                        rt.ap_last_cruise_pace = AP_SLOW_ZONE_SPEED
+                                        rt.ap_cruise_sync_at_ms = now_ms + 2000.0
+                                    end
                                 end
                             end
 
-                            -- Wired stuck recovery (no legacy fallback): re-issue gps_cruise cleanly when wedged.
-                            if state.kind ~= 3 and ap_using_gps and spd < 0.8 and not radar_car_ahead(14.0) and now_ms >= st_any.stuck_reissue_cd_ms then
-                                local ok_tl_s, at_tl_s = try_call("VEHICLE::IS_VEHICLE_STOPPED_AT_TRAFFIC_LIGHTS", "h->b", veh)
-                                if ok_tl_s and at_tl_s == true then
-                                    ap_still_since_ms = -1.0
+                            -- Differentiated stuck.Watch (adapted from ADU stuck.h, MIT):
+                            --   * Ground (1/2): kCalm (mode 1-2) / kFastest (mode 3-4), heading-turn grace + Waits/Idles/Tries + kPatience=90s.
+                            --     3s stop refresh (120s cap) remains untouched for red lights/queues!
+                            --   * Boat/Heli/Plane (3/4/5): kSlow (25/25/50/75/125s).
+                            if ap_using_gps then
+                                local hdg_rad = math.rad(V2.heading_deg(veh))
+                                if state.kind >= 3 then
+                                    local act = V2.stuck_look(px, py, hdg_rad, spd, "tries", false, V2.STUCK_SLOW)
+                                    if (act == "again" or act == "backup") and now_ms >= st_any.stuck_reissue_cd_ms then
+                                        st_any.stuck_reissue_cd_ms = now_ms + 12000.0
+                                        local dx = ap_dest_x or ap_wp_x
+                                        local dy = ap_dest_y or ap_wp_y
+                                        local dz = ap_dest_z or ap_wp_z
+                                        give_drive_task(me, veh, dx, dy, dz, ap_speed_mode, false, "stuck_slow_reissue")
+                                    elseif act == "giveup" then
+                                        reset_ap_state()
+                                        try_call("TASK::CLEAR_PED_TASKS", "h,b->", me, true)
+                                        next_mode = 0
+                                        say = if cfg.language == "es" then "Toma el control: atascado" else "Take over: auto-drive stuck"
+                                    end
                                 else
-                                    if ap_still_since_ms < 0.0 then
-                                        ap_still_since_ms = now_ms
-                                    else
-                                        local stuck_lim = if ap_speed_mode >= 3 then AP_STUCK_FAST_MS else AP_STUCK_CALM_MS
-                                        if (now_ms - ap_still_since_ms) >= stuck_lim then
-                                            ap_still_since_ms = -1.0
-                                            st_any.stuck_reissue_cd_ms = now_ms + 8000.0
-                                            stop_corner_push(me, veh, nil)
-                                            stop_overtake(me, veh, nil)
-                                            try_call("TASK::CLEAR_PED_TASKS", "h,b->", me, true)
-                                            local dx = ap_dest_x or ap_wp_x
-                                            local dy = ap_dest_y or ap_wp_y
-                                            local dz = ap_dest_z or ap_wp_z
-                                            if has_any_gps_route() then
-                                                give_drive_task(me, veh, dx, dy, dz, ap_speed_mode, true, "stuck_reissue")
-                                                vise.log(string.format("fsd: stuck %.0fs -> re-issued gps_cruise", stuck_lim / 1000.0))
-                                            end
+                                    local ok_tl_s, at_tl_s = try_call("VEHICLE::IS_VEHICLE_STOPPED_AT_TRAFFIC_LIGHTS", "h->b", veh)
+                                    local waits = (ok_tl_s and at_tl_s == true) or radar_car_ahead(14.0)
+                                    local driver_kind = if waits then "waits" elseif (ap_speed_mode <= 2 and spd < 0.8) then "idles" else "tries"
+                                    local calm = (ap_speed_mode <= 2)
+                                    local times = if calm then V2.STUCK_CALM else V2.STUCK_FASTEST
+                                    local act = V2.stuck_look(px, py, hdg_rad, spd, driver_kind, calm, times)
+                                    if (act == "again" or act == "backup") and not waits and now_ms >= st_any.stuck_reissue_cd_ms then
+                                        st_any.stuck_reissue_cd_ms = now_ms + 8000.0
+                                        stop_corner_push(me, veh, nil)
+                                        stop_overtake(me, veh, nil)
+                                        local dx = ap_dest_x or ap_wp_x
+                                        local dy = ap_dest_y or ap_wp_y
+                                        local dz = ap_dest_z or ap_wp_z
+                                        if has_any_gps_route() then
+                                            give_drive_task(me, veh, dx, dy, dz, ap_speed_mode, true, "stuck_" .. act)
+                                            vise.log("fsd: stuck.Watch -> " .. act .. " re-issue gps_cruise")
+                                        end
+                                    elseif act == "giveup" and not waits and now_ms >= st_any.stuck_reissue_cd_ms then
+                                        -- Re-issue cleanly without prematurely killing long traffic waits (120s stop refresh governs red lights).
+                                        st_any.stuck_reissue_cd_ms = now_ms + 12000.0
+                                        stop_corner_push(me, veh, nil)
+                                        stop_overtake(me, veh, nil)
+                                        local dx = ap_dest_x or ap_wp_x
+                                        local dy = ap_dest_y or ap_wp_y
+                                        local dz = ap_dest_z or ap_wp_z
+                                        if has_any_gps_route() then
+                                            give_drive_task(me, veh, dx, dy, dz, ap_speed_mode, true, "stuck_giveup_retry")
+                                            vise.log("fsd: stuck.Watch -> giveup threshold reached (re-issued)")
                                         end
                                     end
                                 end
-                            else
-                                ap_still_since_ms = -1.0
                             end
 
                             -- Lost-way recovery while following GPS route: re-issue normal GPS cruise instead of fallback.
-                            if state.kind ~= 3 and ap_using_gps and lost_way(left, spd) then
+                            if (state.kind == 1 or state.kind == 2) and ap_using_gps and lost_way(left, spd) then
                                 stop_corner_push(me, veh, nil)
                                 stop_overtake(me, veh, nil)
                                 local dx = ap_dest_x or ap_wp_x
@@ -2927,9 +3573,21 @@ local function drive(dt: number)
                 end
             end
         elseif next_mode == 2 and veh ~= nil and ap_parking then
-            -- Auto-disable once the vehicle has come to a stop at the destination (or parking task ended).
-            local elapsed_park = now_ms - ap_park_started_at
-            if state.kind == 3 then
+            -- Auto-disable once the vehicle has come to a stop / landed at the destination.
+            local elapsed_park = now_ms - (if state.kind == 4 and st_any.air_landing then st_any.air_land_started_ms else ap_park_started_at)
+            if state.kind == 4 and st_any.air_landing then
+                local ok_s, spd = try_call("ENTITY::GET_ENTITY_SPEED", "h->f32", veh)
+                local cur_spd = if ok_s and is_finite(spd) then spd else 0.0
+                local ok_pp, ppx, ppy, ppz = try_call("ENTITY::GET_ENTITY_COORDS", "h,b->v3", veh, true)
+                local agl = if ok_pp and is_finite(ppz) then V2.height_agl(veh, ppz, ppx, ppy) else 999.0
+                if agl <= 40.0 or elapsed_park >= V2.HELI_LAND_TIMEOUT_MS then
+                    reset_ap_state()
+                    try_call("TASK::CLEAR_PED_TASKS", "h,b->", me, true)
+                    next_mode = 0
+                    say = if cfg.language == "es" then "En destino — aterriza tú" else "At destination — land manually"
+                    vise.log(string.format("fsd: Autodrive: heli descend_done agl=%.1fm spd=%.1f %.1fs", agl, cur_spd, elapsed_park / 1000.0))
+                end
+            elseif state.kind == 3 then
                 local ok_s, spd = try_call("ENTITY::GET_ENTITY_SPEED", "h->f32", veh)
                 local cur_spd = if ok_s and is_finite(spd) then spd else 0.0
                 if cur_spd < 1.0 or elapsed_park >= 4000.0 then
@@ -3072,7 +3730,7 @@ local function update_race_oncoming_guard(veh: string, _wheel_speed: number)
         end
     end
 
-    if not cfg.overtake or ap_speed_mode ~= 4 or not ap_using_gps or state.kind == 3 or ap_parking or ap_slow_zone or not radar_fresh() then
+    if not cfg.overtake or ap_speed_mode ~= 4 or not ap_using_gps or state.kind >= 3 or ap_parking or ap_slow_zone or not radar_fresh() then
         if is_on then
             set_onc(false, if not cfg.overtake then "disabled" elseif not radar_fresh() then "stale_radar" else "mode_guard")
         end
@@ -3129,7 +3787,7 @@ end
 local function update_visual_overtake(_veh: string, _wheel_speed: number)
     -- Pure UI/blinker detector for native autopilot overtakes (never touches steering or tasks).
     local st: any = state
-    if not radar_fresh() or not ap_using_gps or state.kind == 3 or ap_parking or ap_slow_zone or ap_radar == nil then
+    if not radar_fresh() or not ap_using_gps or state.kind >= 3 or ap_parking or ap_slow_zone or ap_radar == nil then
         ap_overtake_dir = 0
         ap_overtake_holding_lane = false
         st.vis_ov_armed_until_ms = 0.0
@@ -3198,7 +3856,7 @@ end
     local st_wh: any = state
     st_wh.wander_hold = false
     st_wh.wander_stop_since_ms = -1.0
-    if state.auto == 2 and not ap_parking and ap_using_gps and on and state.kind ~= 3 and speed < 0.5 and ap_dest_x ~= nil and ap_dest_y ~= nil and ap_dest_z ~= nil then
+    if state.auto == 2 and not ap_parking and ap_using_gps and on and (state.kind == 1 or state.kind == 2) and speed < 0.5 and ap_dest_x ~= nil and ap_dest_y ~= nil and ap_dest_z ~= nil then
         if (st_wh.ap_stop_since_ms or -1.0) < 0.0 then
             st_wh.ap_stop_since_ms = now_ms
             st_wh.ap_cap_logged = false
@@ -3225,7 +3883,7 @@ end
     end
 
     -- Native vehicle autopilot handles lane changes; cfg.overtake toggles radar-guarded oncoming permission (0x200) in Race.
-    if state.auto == 2 and not ap_parking and on and state.kind ~= 3 then
+    if state.auto == 2 and not ap_parking and on and (state.kind == 1 or state.kind == 2) then
         local pushing_corner = update_corner_push(me, veh, speed)
         if not pushing_corner then
             if st_wh.wander_hold ~= true then
@@ -3243,8 +3901,8 @@ end
         stop_overtake(me, veh, nil)
     end
 
-    -- Automatic turn signals for Cruise / Fast / Race only (Street uses the game's own; skip boats).
-    if cfg.blinkers and state.auto == 2 and not ap_parking and ap_speed_mode >= 2 and on and state.kind ~= 3 then
+    -- Automatic turn signals for Cruise / Fast / Race only (Street uses the game's own; skip boats & aircraft).
+    if cfg.blinkers and state.auto == 2 and not ap_parking and ap_speed_mode >= 2 and on and (state.kind == 1 or state.kind == 2) then
         if ap_overtake_dir ~= 0 and not ap_overtake_holding_lane then
             if ap_blinker ~= ap_overtake_dir then
                 set_ap_blinker(veh, ap_overtake_dir, "overtake")
@@ -3266,11 +3924,16 @@ end
     -- Autodrive modes adapt dynamically to each road's live speed limit:
     --   Street = exact limit, Cruise = +25%, Fast = +55%, Race = unlimited (skip boats).
     local share = 1.0
-    local is_land = state.kind ~= 0 and state.kind ~= 3
+    local is_land = (state.kind == 1 or state.kind == 2)
     local ap_cap: number? = nil
     if state.auto == 2 and not ap_parking and on and is_land then
         ap_cap = ap_road_cap_for(veh, ap_speed_mode)
         if ap_cap ~= nil then
+            -- Eased ramp-down (ADU kEase=3.5 m/s2, 2.5s) on sudden road limit drops so deceleration feels smooth.
+            if st_wh.prev_road_cap > 1.0 and ap_cap < st_wh.prev_road_cap - 4.0 then
+                st_wh.ease_drop_until_ms = now_ms + V2.EASE_FOR_MS
+            end
+            st_wh.prev_road_cap = ap_cap
             -- Gentle power taper (never hard-chops throttle at the ceiling -> no exhaust backfire spasms).
             share = clamp((ap_cap + 1.0 - speed) / 6.0, 0.25, 1.0)
         end
@@ -3387,6 +4050,14 @@ end
                         end
                     end
                 end
+                -- Multi-reach bend lookahead (pure Luau port of ADU gps_line.h::forBends, MIT).
+                if gps_event_active() and type(st_wh.gps.pts) == "table" then
+                    local bend_v = V2.bend_speed_limit(st_wh.gps.pts, state.kind)
+                    if is_finite(bend_v) and speed > bend_v + 1.0 then
+                        share = math.min(share, clamp((bend_v - speed + 5.0) / 8.0, 0.08, 0.85))
+                        ap_brake_decel = math.max(ap_brake_decel, clamp((speed - bend_v) * 0.65, 1.0, 6.2))
+                    end
+                end
             end
             local ok_fv, fvx, fvy, _fvz = try_call("ENTITY::GET_ENTITY_FORWARD_VECTOR", "h->v3", veh)
             if ok_fv and is_finite(fvx) and is_finite(fvy) then
@@ -3500,6 +4171,10 @@ end
         end
         -- Smooth high-speed braking cap so emergency stops above ~100 km/h (especially in corners)
         -- decelerate firmly without locking the tail into a spinout.
+        -- Gentle eased ramp-down (ADU kEase=3.5 m/s2, 2.5s) on sudden road-limit drops when no close car ahead.
+        if now_ms < st_wh.ease_drop_until_ms and ap_brake_decel > V2.EASE_DECEL and not radar_car_ahead(22.0) then
+            ap_brake_decel = V2.EASE_DECEL
+        end
         if speed > 27.8 and ap_brake_decel > 0.1 then
             if ap_turn_rate > 0.25 then
                 ap_brake_decel = math.min(ap_brake_decel, 5.2)
@@ -3617,37 +4292,53 @@ end
     end
 
     ui_last_speed_kmh = speed * 3.6
+    st_wh.hdg_deg = V2.heading_deg(veh)
+    if ok_at and is_finite(az) then
+        st_wh.alt_m = V2.height_agl(veh, az, ax, ay)
+    else
+        st_wh.alt_m = 0.0
+    end
+    do
+        local ok_wp_u, wp_u = try_call("MAP::IS_WAYPOINT_ACTIVE", "->b")
+        st_wh.wp_active = (ok_wp_u and wp_u == true)
+    end
     do
         local sl = read_road_limit_cached(veh)
-        ui_last_limit_kmh = if sl > 1.0 then sl * 3.6 else 0.0
+        ui_last_limit_kmh = if sl > 1.0 and is_land then sl * 3.6 else 0.0
     end
     ui_last_gap_m = if radar_fresh() then rgap("ag", "ad", 4.8) else 999.0
     ui_last_dest_left_m = -1.0
     if state.auto == 2 and ok_at and is_finite(ax) and is_finite(ay) and is_finite(az) then
-        if gps_event_active() and is_finite(tonumber((state :: any).gps.rem_m)) then
+        if is_land and gps_event_active() and is_finite(tonumber((state :: any).gps.rem_m)) then
             ui_last_dest_left_m = tonumber((state :: any).gps.rem_m) :: number
+        elseif ap_dest_x ~= nil and ap_dest_y ~= nil and state.kind >= 3 then
+            ui_last_dest_left_m = flat_dist(ax, ay, ap_dest_x, ap_dest_y)
         elseif ap_wp_x ~= nil and ap_wp_y ~= nil then
             ui_last_dest_left_m = flat_dist(ax, ay, ap_wp_x, ap_wp_y)
         end
     end
-    if ap_speed_mode <= 2 and state.auto == 2 and speed < 0.35 then
+    if is_land and ap_speed_mode <= 2 and state.auto == 2 and speed < 0.35 then
         local ok_tl2, at_tl2 = try_call("VEHICLE::IS_VEHICLE_STOPPED_AT_TRAFFIC_LIGHTS", "h->b", veh)
         ui_at_red_light = ok_tl2 and at_tl2 == true
     else
         ui_at_red_light = false
     end
-    (state :: any).ui_braking = (state.auto == 2) and ((ap_brake_decel > 0.35) or ui_at_red_light)
+    (state :: any).ui_braking = (state.auto == 2) and is_land and ((ap_brake_decel > 0.35) or ui_at_red_light)
     if state.auto ~= 2 then
         ui_status_id = "off"
+    elseif state.kind == 4 and st_wh.air_landing then
+        ui_status_id = "landing"
     elseif ap_parking then
         ui_status_id = "parking"
+    elseif state.kind == 4 or state.kind == 5 then
+        ui_status_id = "air_cruise"
     elseif ap_overtake_dir ~= 0 and ap_overtake_holding_lane then
         ui_status_id = "hold"
     elseif ap_overtake_dir ~= 0 then
         ui_status_id = "overtake"
     elseif now_ms < ui_oncoming_wait_until_ms then
         ui_status_id = "oncoming"
-    elseif ui_at_red_light or (speed < 0.5 and ui_last_gap_m < 14.0) then
+    elseif ui_at_red_light or (is_land and speed < 0.5 and ui_last_gap_m < 14.0) then
         ui_status_id = "light"
     else
         ui_status_id = "cruise"
@@ -3666,7 +4357,7 @@ end
 end
 
 -- ---- lifecycle & Coil FSD event-bus bridge ----------------------------------------------------------------
-vise.log("fsd: Coil FSD v1.1.1 loaded (F1 panel | LB+D-Pad L/R or Numpad 1 | W/S or LT/RT to cancel)")
+vise.log("fsd: Coil FSD v2.0.0 loaded (F1 panel | LB+D-Pad L/R or Numpad 1 | W/S or LT/RT to cancel)")
 
 local function cycle_autodrive(dir: number)
     if not cfg.on then
@@ -3691,7 +4382,7 @@ local function cycle_autodrive(dir: number)
         ap_pace_changed = true
         local es = cfg.language == "es"
         emit_toast(
-            AP_MODE_NAMES[ap_speed_mode],
+            V2.mode_label(state.kind, ap_speed_mode),
             if es then "Modo cambiado" else "Speed profile updated",
             "blue",
             1600.0,
@@ -3707,6 +4398,7 @@ local function emit_hud_state(force: boolean?)
         return
     end
     ui_hud_emit_at_ms = now_ms + 66.0 -- ~15 Hz
+    local st_h: any = state
     emit_event("fsd:hud", {
         in_veh = state.car ~= nil,
         kind = state.kind,
@@ -3720,6 +4412,10 @@ local function emit_hud_state(force: boolean?)
         state_id = ui_status_id,
         overtake_dir = ap_overtake_dir,
         dest_left = ui_last_dest_left_m,
+        alt_m = st_h.alt_m,
+        hdg_deg = st_h.hdg_deg,
+        wp_active = st_h.wp_active,
+        cfg_heli_alt = cfg.heli_alt,
         cfg_on = cfg.on,
         cfg_default_mode = cfg.default_mode,
         cfg_overtake = cfg.overtake,
@@ -3759,13 +4455,23 @@ if vise.events ~= nil and type(vise.events.on) == "function" then
             elseif state.auto == 2 then
                 ask = 2
             end
+        elseif cmd == "set_heli_alt" then
+            local a = tonumber(p.val)
+            if a ~= nil and is_finite(a) then
+                cfg.heli_alt = clamp(math.floor(a), 30, 350)
+                save_cfg()
+                if state.auto == 2 and state.kind == 4 and not (state :: any).air_landing then
+                    ap_pace_changed = true
+                end
+                emit_toast(string.format("%d m", cfg.heli_alt), if cfg.language == "es" then "Altura de crucero" else "Heli cruise altitude", "blue", 1500.0, false)
+            end
         elseif cmd == "set_mode" then
             local m = tonumber(p.mode)
             if m ~= nil then
                 local nm = clamp(math.floor(m), 1, #AP_MODE_NAMES)
                 cfg.default_mode = nm
                 ap_speed_mode = nm
-                if state.auto == 2 then
+                if state.auto == 2 and state.kind ~= 3 then
                     ap_pace_changed = true
                 end
                 save_cfg()
@@ -3885,6 +4591,39 @@ vise.on_tick(function(dt: number)
             elseif pad_prev_p then
                 cycle_autodrive(-1)
             end
+            -- Live helicopter altitude presets via LB + D-Pad Up / Down (documented free!).
+            if state.kind == 4 then
+                local up_p = pad_pressed("DPAD_UP")
+                local dn_p = pad_pressed("DPAD_DOWN")
+                if up_p or dn_p then
+                    local presets = V2.HELI_ALT_PRESETS
+                    local cur_i = 2
+                    local best_d = 9999.0
+                    for i = 1, #presets do
+                        local d = math.abs(presets[i] - (tonumber(cfg.heli_alt) or 80.0))
+                        if d < best_d then best_d = d; cur_i = i end
+                    end
+                    local nxt_i = clamp(cur_i + (if up_p then 1 else -1), 1, #presets)
+                    cfg.heli_alt = presets[nxt_i]
+                    save_cfg()
+                    if state.auto == 2 and not (state :: any).air_landing then
+                        ap_pace_changed = true
+                    end
+                    emit_toast(string.format("%d m", cfg.heli_alt), if cfg.language == "es" then "Altura de crucero" else "Heli cruise altitude", "blue", 1500.0, false)
+                end
+            end
+        end
+        -- Boat dock button: holding X (>= 0.45 s) while Boat mode is engaged cancels autopilot cleanly.
+        if state.kind == 3 and state.auto == 2 and pad_down("X") then
+            local st_bx: any = state
+            st_bx.boat_x_hold_ms = (st_bx.boat_x_hold_ms or 0.0) + step_dt * 1000.0
+            if st_bx.boat_x_hold_ms >= 450.0 then
+                st_bx.boat_x_hold_ms = 0.0
+                ask = 2
+                vise.log("fsd: boat dock button (X hold) -> off")
+            end
+        else
+            (state :: any).boat_x_hold_ms = 0.0
         end
         if cfg.kb_start_vk > 0 and vk_just_pressed(cfg.kb_start_vk) then
             cycle_autodrive(1)
@@ -3944,6 +4683,9 @@ local fsd_ui = fsd_ui_mod.init({
     set_ui_panel_open = function(v) ui_panel_open = v end,
     get_ui_toast_title = function() return ui_toast_title end,
     set_ui_toast_title = function(v) ui_toast_title = v end,
+    get_alt_m = function() return (state :: any).alt_m end,
+    get_hdg_deg = function() return (state :: any).hdg_deg end,
+    get_wp_active = function() return (state :: any).wp_active end,
 })
 ui_poll_panel_keys = fsd_ui.poll_panel_keys
 ui_update_visuals = fsd_ui.update_visuals

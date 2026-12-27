@@ -3,6 +3,15 @@
 // ZERO GPU/D3D12/DXGI/SwapChain/MinHook hooks, ZERO memory writes: completely safe with LARP's DX12
 // wrapper, DLSS, XeSS, FSR, and Frame Generation 2x+.
 //
+// Attribution (MIT):
+//   Chunked 4 KB pool reads, strict vehicle pool header checks, two-anchor >=0.25 s velocity
+//   tracking (all_vehicles.h), and wrong-way route-projection bias (gps_line.h) are adapted from
+//   EraSoftware/AutoDriveUnlocked — Copyright (c) 2026 Polaris, MIT License.
+//
+// Feasibility note (pilot.h / car_inputs.h):
+//   AutoDriveUnlocked's own-driver (pilot.h) requires car_inputs.h direct game-function control
+//   writes and heavy continuous raycasting, so it is NOT ported into fsd-radar.asi.
+//
 // Emits:
 //   * "fsd:radar" (10 Hz while driving): scalar gaps/speeds/blinkers + up to 16 closest nearby
 //     vehicles in "cars":[[fwd,lat,hw,dir,lead,blk],...] (-4..65 m, ±10.5 m) for the mini-widget.
@@ -11,6 +20,7 @@
 //     turn instruction (type == 2), remaining distance, slot index, and destination coords.
 //   * "fsd:mouse" (~30 Hz while panel is open): Win32 cursor pos & left button state for click/drag.
 
+#ifndef FSD_RADAR_TEST_ONLY
 #include "include/vise.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -20,6 +30,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -32,6 +43,255 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+// Pure, host-independent math/pool/velocity helpers (unit-testable with -DFSD_RADAR_TEST_ONLY).
+namespace radar_math {
+
+constexpr std::uint32_t kVehiclePoolStride = 0x100u;
+constexpr std::uint32_t kVehiclePoolMaxPlaces = 16384u;
+constexpr std::uint32_t kVehiclePoolTakenMask = 0x1FFFFu;
+constexpr std::size_t kPoolReadChunkBytes = 0x1000u;
+constexpr double kSectorSizeM = 32.0;
+constexpr float kWrongWayPenaltyM = 25.0f;
+constexpr float kWrongWayCosThreshold = 0.35f;
+
+struct RawPoolHeader {
+    std::uintptr_t storage = 0;
+    std::uint32_t stride = 0;
+    std::uint32_t places = 0;
+    std::uint32_t used = 0;
+    std::uintptr_t flags = 0;
+    std::uint32_t mask = 0;
+};
+
+inline bool finite3(const float v[3], float limit) noexcept {
+    for (int i = 0; i < 3; ++i) {
+        if (!std::isfinite(v[i]) || std::fabs(v[i]) > limit) return false;
+    }
+    return true;
+}
+
+inline bool validate_pool_header(const RawPoolHeader& h, bool strict_vehicle) noexcept {
+    if (h.storage < 0x10000u || h.flags < 0x10000u || h.places == 0u || h.stride == 0u) return false;
+    if (strict_vehicle) {
+        // Matches GTA VI 1.0.2.1 vehicle pool layout (EraSoftware/AutoDriveUnlocked all_vehicles.h).
+        if (h.stride != kVehiclePoolStride || h.mask != kVehiclePoolTakenMask || h.places > kVehiclePoolMaxPlaces) {
+            return false;
+        }
+    } else {
+        if (h.stride < 64u || h.stride > 32768u || h.places > 32768u) return false;
+    }
+    const std::uintptr_t max_addr = std::numeric_limits<std::uintptr_t>::max();
+    if (static_cast<std::size_t>(h.places) > (max_addr - h.storage) / h.stride) return false;
+    if (static_cast<std::size_t>(h.places) > (max_addr - h.flags) / sizeof(std::uint32_t)) return false;
+    return true;
+}
+
+template <typename CopyFn>
+inline std::size_t read_chunks(std::uintptr_t src_addr, std::uint8_t* dst, std::size_t total_bytes,
+                               std::size_t chunk_bytes, CopyFn copy) noexcept {
+    if (!dst || total_bytes == 0u || chunk_bytes == 0u) return 0u;
+    const std::uintptr_t max_addr = std::numeric_limits<std::uintptr_t>::max();
+    if (total_bytes > max_addr - src_addr) {
+        std::memset(dst, 0, total_bytes);
+        return 0u;
+    }
+    std::size_t ok_chunks = 0u;
+    for (std::size_t off = 0u; off < total_bytes; off += chunk_bytes) {
+        const std::size_t n = std::min(chunk_bytes, total_bytes - off);
+        if (copy(src_addr + off, dst + off, n)) {
+            ++ok_chunks;
+        } else {
+            std::memset(dst + off, 0, n);
+        }
+    }
+    return ok_chunks;
+}
+
+inline bool unpack_sector_pos(const std::uint8_t raw16[16], float out[3]) noexcept {
+    float p[3] = {};
+    std::int16_t sector[2] = {};
+    std::memcpy(p, raw16, sizeof(p));
+    std::memcpy(sector, raw16 + 12u, sizeof(sector));
+    const double wx = static_cast<double>(p[0]) + kSectorSizeM * static_cast<double>(sector[0]);
+    const double wy = static_cast<double>(p[1]) + kSectorSizeM * static_cast<double>(sector[1]);
+    const double wz = static_cast<double>(p[2]);
+    if (!std::isfinite(wx) || !std::isfinite(wy) || !std::isfinite(wz)) return false;
+    out[0] = static_cast<float>(wx);
+    out[1] = static_cast<float>(wy);
+    out[2] = static_cast<float>(wz);
+    return finite3(out, 80000.0f);
+}
+
+inline bool read_basis_from_slot(const std::uint8_t* slot_bytes, std::size_t slot_len,
+                                 std::size_t right_off, std::size_t fwd_off,
+                                 float right2[2], float fwd2[2], float& out_fwd_slope) noexcept {
+    if (!slot_bytes || right_off + 12u > slot_len || fwd_off + 12u > slot_len) return false;
+    float r[3] = {}, f[3] = {};
+    std::memcpy(r, slot_bytes + right_off, sizeof(r));
+    std::memcpy(f, slot_bytes + fwd_off, sizeof(f));
+    if (!finite3(r, 2.0f) || !finite3(f, 2.0f)) return false;
+    const float rl = std::sqrt(r[0] * r[0] + r[1] * r[1]);
+    const float fl = std::sqrt(f[0] * f[0] + f[1] * f[1]);
+    if (rl < 0.05f || fl < 0.05f) return false;
+    right2[0] = r[0] / rl;
+    right2[1] = r[1] / rl;
+    fwd2[0] = f[0] / fl;
+    fwd2[1] = f[1] / fl;
+    out_fwd_slope = std::clamp(f[2] / fl, -0.55f, 0.55f);
+    return true;
+}
+
+inline bool read_fwd_from_slot(const std::uint8_t* slot_bytes, std::size_t slot_len,
+                               std::size_t fwd_off, float fwd2[2]) noexcept {
+    if (!slot_bytes || fwd_off + 12u > slot_len) return false;
+    float f[3] = {};
+    std::memcpy(f, slot_bytes + fwd_off, sizeof(f));
+    if (!finite3(f, 2.0f)) return false;
+    const float fl = std::sqrt(f[0] * f[0] + f[1] * f[1]);
+    if (fl < 0.05f) return false;
+    fwd2[0] = f[0] / fl;
+    fwd2[1] = f[1] / fl;
+    return true;
+}
+
+// Two-anchor >=0.25 s velocity tracker adapted from EraSoftware/AutoDriveUnlocked all_vehicles.h (MIT).
+// Suppresses 10 Hz quantization noise and coarse far-entity step jitter while rejecting teleports/slot reuse.
+struct VelocityTracker {
+    static constexpr double kWindowSec = 0.25;
+    static constexpr double kMaxStaleSec = 1.0;
+    static constexpr double kMaxSpeedMps = 140.0;
+    static constexpr double kTeleportSlackM = 3.0;
+
+    struct Anchor {
+        double at = -1e9;
+        double x = 0.0;
+        double y = 0.0;
+    };
+
+    Anchor older{};
+    Anchor newer{};
+    double vx = 0.0;
+    double vy = 0.0;
+    bool valid = false;
+
+    void reset(double now, double x, double y) noexcept {
+        older = Anchor{now, x, y};
+        newer = older;
+        vx = 0.0;
+        vy = 0.0;
+        valid = false;
+    }
+
+    bool update(double now, double x, double y, float& out_speed) noexcept {
+        if (!std::isfinite(now) || !std::isfinite(x) || !std::isfinite(y)) {
+            out_speed = -1.0f;
+            valid = false;
+            return false;
+        }
+        const double since = now - newer.at;
+        if (since > kMaxStaleSec || since < 0.0 ||
+            std::hypot(x - newer.x, y - newer.y) > kMaxSpeedMps * since + kTeleportSlackM) {
+            reset(now, x, y);
+            out_speed = -1.0f;
+            return false;
+        }
+        if (since >= kWindowSec) {
+            older = newer;
+            newer = Anchor{now, x, y};
+        }
+        const double dt = now - older.at;
+        if (dt < kWindowSec) {
+            out_speed = -1.0f;
+            valid = false;
+            return false;
+        }
+        const double cvx = (x - older.x) / dt;
+        const double cvy = (y - older.y) / dt;
+        const double spd = std::hypot(cvx, cvy);
+        if (!std::isfinite(spd) || spd < 0.0 || spd > kMaxSpeedMps) {
+            reset(now, x, y);
+            out_speed = -1.0f;
+            return false;
+        }
+        vx = cvx;
+        vy = cvy;
+        valid = true;
+        out_speed = static_cast<float>(spd);
+        return true;
+    }
+};
+
+struct Vec3 {
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+};
+
+// Projects car position onto a route polyline, preferring same-Z (<=6 m) and penalizing
+// wrong-way segments (dot(fwd, seg) <= 0.35*|seg|) by +25 m (adapted from gps_line.h, MIT).
+inline bool project_on_route(const std::vector<Vec3>& pts, const std::vector<float>& cum_s,
+                             const Vec3& car, const float* my_fwd2,
+                             float& out_s, float& out_off_m) noexcept {
+    const std::size_t n = pts.size();
+    if (n < 2u || cum_s.size() != n) return false;
+
+    const bool has_fwd = my_fwd2 != nullptr && std::hypot(my_fwd2[0], my_fwd2[1]) > 0.05f;
+    const float f_len = has_fwd ? std::hypot(my_fwd2[0], my_fwd2[1]) : 1.0f;
+    const float fx = has_fwd ? (my_fwd2[0] / f_len) : 0.0f;
+    const float fy = has_fwd ? (my_fwd2[1] / f_len) : 0.0f;
+
+    float best_score_z = std::numeric_limits<float>::infinity();
+    float best_off_z = 0.0f;
+    float best_s_z = 0.0f;
+    float best_score_any = std::numeric_limits<float>::infinity();
+    float best_off_any = 0.0f;
+    float best_s_any = 0.0f;
+
+    for (std::size_t i = 0; i + 1u < n; ++i) {
+        const Vec3& a = pts[i];
+        const Vec3& b = pts[i + 1u];
+        const float ex = b.x - a.x;
+        const float ey = b.y - a.y;
+        const float len2 = ex * ex + ey * ey;
+        float t = len2 > 1e-6f ? ((car.x - a.x) * ex + (car.y - a.y) * ey) / len2 : 0.0f;
+        t = std::clamp(t, 0.0f, 1.0f);
+        const float px = a.x + ex * t;
+        const float py = a.y + ey * t;
+        const float pz = a.z + (b.z - a.z) * t;
+        const float off = std::hypot(px - car.x, py - car.y);
+        float score = off;
+        if (has_fwd && len2 > 1e-4f) {
+            const float seg_len = std::sqrt(len2);
+            const bool wrong_way = (fx * ex + fy * ey) <= kWrongWayCosThreshold * seg_len;
+            if (wrong_way) score += kWrongWayPenaltyM;
+        }
+        const float seg_s = cum_s[i] + (cum_s[i + 1u] - cum_s[i]) * t;
+        if (score < best_score_any) {
+            best_score_any = score;
+            best_off_any = off;
+            best_s_any = seg_s;
+        }
+        if (std::fabs(pz - car.z) <= 6.0f && score < best_score_z) {
+            best_score_z = score;
+            best_off_z = off;
+            best_s_z = seg_s;
+        }
+    }
+
+    if (std::isfinite(best_score_z)) {
+        out_s = best_s_z;
+        out_off_m = best_off_z;
+    } else {
+        out_s = best_s_any;
+        out_off_m = best_off_any;
+    }
+    return true;
+}
+
+} // namespace radar_math
+
+#ifndef FSD_RADAR_TEST_ONLY
 
 namespace {
 
@@ -197,23 +457,13 @@ inline bool read_val(std::uintptr_t addr, T& out) noexcept {
 }
 
 inline bool finite3(const float v[3], float limit) noexcept {
-    for (int i = 0; i < 3; ++i) {
-        if (!std::isfinite(v[i]) || std::fabs(v[i]) > limit) return false;
-    }
-    return true;
+    return radar_math::finite3(v, limit);
 }
 
 inline bool unpack_position(std::uintptr_t entity, float out[3]) noexcept {
-    std::uint32_t raw[4] = {};
+    std::uint8_t raw[16] = {};
     if (!read_mem(entity + kEntityPositionOff, raw, sizeof(raw))) return false;
-    float f[3] = {};
-    std::memcpy(f, raw, sizeof(f));
-    const auto cell_x = static_cast<std::int16_t>(raw[3] & 0xFFFFu);
-    const auto cell_y = static_cast<std::int16_t>(raw[3] >> 16);
-    out[0] = f[0] + static_cast<float>(cell_x) * 32.0f;
-    out[1] = f[1] + static_cast<float>(cell_y) * 32.0f;
-    out[2] = f[2];
-    return finite3(out, 80000.0f);
+    return radar_math::unpack_sector_pos(raw, out);
 }
 
 inline bool read_basis_2d(std::uintptr_t entity, float right2[2], float fwd2[2], float& out_fwd_slope) noexcept {
@@ -229,16 +479,6 @@ inline bool read_basis_2d(std::uintptr_t entity, float right2[2], float fwd2[2],
     fwd2[0] = f[0] / fl;
     fwd2[1] = f[1] / fl;
     out_fwd_slope = std::clamp(f[2] / fl, -0.55f, 0.55f);
-    return true;
-}
-
-inline bool read_fwd_2d(std::uintptr_t entity, float fwd2[2]) noexcept {
-    float f[3] = {};
-    if (!read_mem(entity + kEntityForwardOff, f, sizeof(f)) || !finite3(f, 2.0f)) return false;
-    const float fl = std::sqrt(f[0] * f[0] + f[1] * f[1]);
-    if (fl < 0.05f) return false;
-    fwd2[0] = f[0] / fl;
-    fwd2[1] = f[1] / fl;
     return true;
 }
 
@@ -264,26 +504,31 @@ struct PoolInfo {
     std::uint32_t mask = 0;
 };
 
-bool read_pool(std::uintptr_t base, std::uint32_t rva, PoolInfo& out) noexcept {
+bool read_pool(std::uintptr_t base, std::uint32_t rva, PoolInfo& out, bool strict_vehicle = false) noexcept {
     std::uintptr_t at = 0;
     if (!read_val(base + rva, at) || at < 0x10000u) return false;
-    std::uint8_t head[0x34] = {};
+    std::uint8_t head[0x38] = {};
     if (!read_mem(at, head, sizeof(head))) return false;
-    std::memcpy(&out.storage, head + 0x00, 8);
-    std::memcpy(&out.size, head + 0x08, 4);
-    std::memcpy(&out.count, head + 0x0C, 4);
-    std::memcpy(&out.flags, head + 0x28, 8);
-    std::memcpy(&out.mask, head + 0x30, 4);
-    return out.storage >= 0x10000u && out.flags >= 0x10000u && out.size >= 64u && out.size <= 32768u &&
-           out.count > 0u && out.count <= 32768u;
+    radar_math::RawPoolHeader h{};
+    std::memcpy(&h.storage, head + 0x00, 8);
+    std::memcpy(&h.stride, head + 0x08, 4);
+    std::memcpy(&h.places, head + 0x0C, 4);
+    std::memcpy(&h.used, head + 0x10, 4);
+    std::memcpy(&h.flags, head + 0x28, 8);
+    std::memcpy(&h.mask, head + 0x30, 4);
+    if (!radar_math::validate_pool_header(h, strict_vehicle)) return false;
+    out.storage = h.storage;
+    out.size = h.stride;
+    out.count = h.places;
+    out.flags = h.flags;
+    out.mask = h.mask;
+    return true;
 }
 
 struct TrackedVeh {
     std::uint32_t id = 0;
     std::uintptr_t ent = 0;
-    float x = 0.0f, y = 0.0f, z = 0.0f;
-    float speed = -1.0f;
-    std::uint32_t samples = 0;
+    radar_math::VelocityTracker vel{};
     std::uint64_t stamp = 0;
 };
 
@@ -318,11 +563,7 @@ struct VisPed {
     float lat = 0.0f;
 };
 
-struct Vec3 {
-    float x = 0.0f;
-    float y = 0.0f;
-    float z = 0.0f;
-};
+using radar_math::Vec3;
 
 struct Vec2 {
     float fwd = 0.0f;
@@ -373,6 +614,7 @@ struct State {
     double emit_acc = 0.0;
     double mouse_acc = 0.0;
     double road_acc = 1.0;
+    double scan_clock = 0.0;
     std::uint64_t frame_stamp = 0;
     bool panel_open = false;
     bool prev_lmb = false;
@@ -380,7 +622,9 @@ struct State {
     std::unordered_map<std::uint32_t, VehDims> ent_dims;
     std::unordered_map<std::uint64_t, VehDims> model_dims;
     std::vector<std::uint32_t> flags_buf;
+    std::vector<std::uint8_t> veh_pool_buf;
     std::vector<std::uint32_t> ped_flags_buf;
+    bool logged_bad_veh_pool = false;
     bool logged_ped_pool = false;
     bool logged_ped_fail = false;
     int road_my_lanes = 2;
@@ -579,46 +823,21 @@ VehDims get_vehicle_dims(std::uint32_t eid, std::uintptr_t ent, int& lookups_lef
     return fallback;
 }
 
-float update_speed(std::uint32_t id, std::uintptr_t ent, const float pos[3], float dt) noexcept {
+float update_speed(std::uint32_t id, std::uintptr_t ent, const float pos[3], double now) noexcept {
     auto it = g_state.prev.find(id);
     if (it == g_state.prev.end() || it->second.id != id || it->second.ent != ent) {
-        g_state.prev[id] = TrackedVeh{id, ent, pos[0], pos[1], pos[2], -1.0f, 1u, g_state.frame_stamp};
+        TrackedVeh tv{};
+        tv.id = id;
+        tv.ent = ent;
+        tv.vel.reset(now, pos[0], pos[1]);
+        tv.stamp = g_state.frame_stamp;
+        g_state.prev[id] = tv;
         return -1.0f;
     }
-    // Pause / hitch guard: hold previous speed instead of dividing by a huge dt or dipping to 0.
-    if (dt < 0.01f || dt > 0.35f) {
-        const float dx = pos[0] - it->second.x;
-        const float dy = pos[1] - it->second.y;
-        const float dz = pos[2] - it->second.z;
-        const float moved = std::sqrt(dx * dx + dy * dy + dz * dz);
-        it->second.x = pos[0];
-        it->second.y = pos[1];
-        it->second.z = pos[2];
-        it->second.stamp = g_state.frame_stamp;
-        if (moved > 25.0f) {
-            it->second.speed = -1.0f;
-            it->second.samples = 1u;
-            return -1.0f;
-        }
-        return it->second.speed;
-    }
-    const float dx = pos[0] - it->second.x;
-    const float dy = pos[1] - it->second.y;
-    const float dz = pos[2] - it->second.z;
-    const float raw_spd = std::sqrt(dx * dx + dy * dy + dz * dz) / dt;
-    float next_spd = it->second.speed;
-    if (std::isfinite(raw_spd) && raw_spd >= 0.0f && raw_spd <= 140.0f) {
-        next_spd = (it->second.samples < 2u || next_spd < 0.0f)
-                       ? raw_spd
-                       : (it->second.speed * 0.45f + raw_spd * 0.55f);
-    }
-    it->second.x = pos[0];
-    it->second.y = pos[1];
-    it->second.z = pos[2];
-    it->second.speed = next_spd;
-    it->second.samples = std::min<std::uint32_t>(it->second.samples + 1u, 100u);
+    float spd = -1.0f;
+    it->second.vel.update(now, pos[0], pos[1], spd);
     it->second.stamp = g_state.frame_stamp;
-    return next_spd;
+    return spd;
 }
 
 inline float dist2d(const Vec3& a, const Vec3& b) noexcept {
@@ -669,48 +888,8 @@ std::uintptr_t resolve_gps_slots() noexcept {
 }
 
 bool project_car_on_route(const std::vector<Vec3>& pts, const std::vector<float>& cum_s,
-                          const Vec3& car, float& out_s, float& out_off_m) noexcept {
-    const std::size_t n = pts.size();
-    if (n < 2u || cum_s.size() != n) return false;
-
-    float best_d2_z = std::numeric_limits<float>::infinity();
-    float best_s_z = 0.0f;
-    float best_d2_any = std::numeric_limits<float>::infinity();
-    float best_s_any = 0.0f;
-
-    for (std::size_t i = 0; i + 1u < n; ++i) {
-        const Vec3& a = pts[i];
-        const Vec3& b = pts[i + 1u];
-        const float ex = b.x - a.x;
-        const float ey = b.y - a.y;
-        const float len2 = ex * ex + ey * ey;
-        float t = len2 > 1e-6f ? ((car.x - a.x) * ex + (car.y - a.y) * ey) / len2 : 0.0f;
-        t = std::clamp(t, 0.0f, 1.0f);
-        const float px = a.x + ex * t;
-        const float py = a.y + ey * t;
-        const float pz = a.z + (b.z - a.z) * t;
-        const float dx = px - car.x;
-        const float dy = py - car.y;
-        const float d2 = dx * dx + dy * dy;
-        const float seg_s = cum_s[i] + (cum_s[i + 1u] - cum_s[i]) * t;
-        if (d2 < best_d2_any) {
-            best_d2_any = d2;
-            best_s_any = seg_s;
-        }
-        if (std::fabs(pz - car.z) <= 6.0f && d2 < best_d2_z) {
-            best_d2_z = d2;
-            best_s_z = seg_s;
-        }
-    }
-
-    if (std::isfinite(best_d2_z)) {
-        out_s = best_s_z;
-        out_off_m = std::sqrt(best_d2_z);
-    } else {
-        out_s = best_s_any;
-        out_off_m = std::sqrt(best_d2_any);
-    }
-    return true;
+                          const Vec3& car, const float* my_fwd, float& out_s, float& out_off_m) noexcept {
+    return radar_math::project_on_route(pts, cum_s, car, my_fwd, out_s, out_off_m);
 }
 
 Vec3 interp_route(const std::vector<Vec3>& pts, const std::vector<float>& cum_s, float s) noexcept {
@@ -996,7 +1175,7 @@ SlotReadResult try_load_gps_slot(std::uintptr_t slot_addr, int slot_idx, const V
             return SlotReadResult::Empty;
         }
         float stage_s = 0.0f, stage_off_m = kFar;
-        if (!project_car_on_route(stage.pts, stage.cum_s, car, stage_s, stage_off_m) || stage_off_m > max_off) {
+        if (!project_car_on_route(stage.pts, stage.cum_s, car, my_fwd, stage_s, stage_off_m) || stage_off_m > max_off) {
             return SlotReadResult::Empty;
         }
         // Commit validated staging route into active cache (O(1) buffer swaps, never clobbers on reject).
@@ -1021,7 +1200,7 @@ SlotReadResult try_load_gps_slot(std::uintptr_t slot_addr, int slot_idx, const V
     }
 
     float car_s = 0.0f, off_m = kFar;
-    if (!project_car_on_route(gps.pts, gps.cum_s, car, car_s, off_m) || off_m > max_off) {
+    if (!project_car_on_route(gps.pts, gps.cum_s, car, my_fwd, car_s, off_m) || off_m > max_off) {
         return SlotReadResult::Empty;
     }
 
@@ -1159,11 +1338,11 @@ void update_and_emit_gps(const float my_pos[3], const float my_right[2], const f
         const float hold_max_off = (g_state.gps.slot == kGpsWaypointSlot) ? kGpsWaypointMaxOffM : kGpsMissionMaxOffM;
         if (saw_tear && g_state.gps.valid && g_state.gps.tear_hold < kGpsMaxTearHoldTicks) {
             ++g_state.gps.tear_hold;
-            if (!project_car_on_route(g_state.gps.pts, g_state.gps.cum_s, car, car_s, off_m) ||
+            if (!project_car_on_route(g_state.gps.pts, g_state.gps.cum_s, car, my_fwd, car_s, off_m) ||
                 off_m > hold_max_off) {
                 g_state.road_has_last = false;
-            g_state.road_acc = 1.0;
-            g_state.gps.valid = false;
+                g_state.road_acc = 1.0;
+                g_state.gps.valid = false;
                 g_state.gps.instr_ok = false;
                 g_state.gps.slot = -1;
                 emit_gps_inactive(slot0_pending);
@@ -1466,7 +1645,14 @@ void scan_vehicles(double dt) noexcept {
     }
 
     PoolInfo pool{};
-    if (!read_pool(g_state.base, kVehiclePoolRva, pool) || my_veh < pool.storage) return;
+    if (!read_pool(g_state.base, kVehiclePoolRva, pool, true) || my_veh < pool.storage) {
+        if (!g_state.logged_bad_veh_pool) {
+            g_state.logged_bad_veh_pool = true;
+            log_msg(g_state.host, VISE_LOG_WARN,
+                    "fsd-radar: vehicle pool header failed strict 1.0.2.1 check (stride=0x100, mask=0x1FFFF, places<=16384)");
+        }
+        return;
+    }
     const std::uintptr_t my_off = my_veh - pool.storage;
     if ((my_off % pool.size) != 0 || (my_off / pool.size) >= pool.count) return;
 
@@ -1480,18 +1666,26 @@ void scan_vehicles(double dt) noexcept {
 
     g_state.logged_in_veh = true;
     ++g_state.frame_stamp;
+    g_state.scan_clock += dt;
+    const double now = g_state.scan_clock;
 
-    // Emit direct GPS route feed even if vehicle pool flags read fails momentarily.
+    // Emit direct GPS route feed even if vehicle pool flags/buffer read fails momentarily.
     update_and_emit_gps(my_pos, my_right, my_fwd);
     update_and_emit_roads(dt, my_pos, my_right, my_fwd);
 
     g_state.flags_buf.resize(pool.count);
     if (!read_mem(pool.flags, g_state.flags_buf.data(), static_cast<std::size_t>(pool.count) * 4u)) return;
 
-    const float fdt = static_cast<float>(dt);
+    const std::size_t pool_bytes = static_cast<std::size_t>(pool.count) * static_cast<std::size_t>(pool.size);
+    g_state.veh_pool_buf.resize(pool_bytes);
+    const std::size_t ok_chunks = radar_math::read_chunks(
+        pool.storage, g_state.veh_pool_buf.data(), pool_bytes, radar_math::kPoolReadChunkBytes,
+        [](std::uintptr_t src, std::uint8_t* dst, std::size_t n) noexcept { return read_mem(src, dst, n); });
+    if (ok_chunks == 0u) return;
+
     int dim_lookups_left = kMaxDimLookupsPerScan;
     int count = 0;
-    const float my_spd_raw = update_speed(my_id, my_veh, my_pos, fdt);
+    const float my_spd_raw = update_speed(my_id, my_veh, my_pos, now);
     const float my_speed = my_spd_raw >= 0.0f ? my_spd_raw : 0.0f;
     const VehDims my_dims = get_vehicle_dims(my_id, my_veh, dim_lookups_left);
 
@@ -1516,10 +1710,12 @@ void scan_vehicles(double dt) noexcept {
         if (!slot_used(g_state.flags_buf[i], pool.mask)) continue;
         const std::uintptr_t ent = pool.storage + static_cast<std::uintptr_t>(i) * pool.size;
         if (ent == my_veh) continue;
+        const std::uint8_t* slot = g_state.veh_pool_buf.data() + static_cast<std::size_t>(i) * pool.size;
         std::uintptr_t vt = 0;
-        if (!read_val(ent, vt) || vt < 0x10000u) continue;
+        std::memcpy(&vt, slot, sizeof(vt));
+        if (vt < 0x10000u) continue;
         float pos[3] = {};
-        if (!unpack_position(ent, pos)) continue;
+        if (!radar_math::unpack_sector_pos(slot + kEntityPositionOff, pos)) continue;
         const float dx = pos[0] - my_pos[0];
         const float dy = pos[1] - my_pos[1];
         const float dz = pos[2] - my_pos[2];
@@ -1532,13 +1728,14 @@ void scan_vehicles(double dt) noexcept {
         const float max_dz = (std::fabs(fwd) > kMaxDzFarDistM) ? kMaxDzFarM : kMaxDzNearM;
         if (std::fabs(dz_rel) > max_dz) continue;
         std::uint32_t eid = 0;
-        if (!read_val(ent + kEntityIdOff, eid) || eid == 0u) continue;
+        std::memcpy(&eid, slot + kEntityIdOff, sizeof(eid));
+        if (eid == 0u) continue;
 
-        const float spd = update_speed(eid, ent, pos, fdt);
+        const float spd = update_speed(eid, ent, pos, now);
         float other_fwd[2] = {};
         int dir = 0;
         float dot_f = 1.0f, dot_r = 0.0f;
-        if (read_fwd_2d(ent, other_fwd)) {
+        if (radar_math::read_fwd_from_slot(slot, pool.size, kEntityForwardOff, other_fwd)) {
             const float dot = other_fwd[0] * my_fwd[0] + other_fwd[1] * my_fwd[1];
             dot_f = std::fabs(dot);
             dot_r = std::fabs(other_fwd[0] * my_right[0] + other_fwd[1] * my_right[1]);
@@ -1712,7 +1909,7 @@ void scan_vehicles(double dt) noexcept {
         log_msg(g_state.host, VISE_LOG_WARN, "fsd-radar: ped pool unavailable (0x0ABB6918)");
     }
 
-    char json[2816] = {};
+    char json[3584] = {};
     JsonBuf jb(json, sizeof(json));
     if (!jb.appendf(
             "{\"ok\":true,\"n\":%d,\"spd\":%.1f,\"sz\":%d,\"ml\":%.1f,\"mw\":%.1f,"
@@ -1814,7 +2011,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
         info->abi_major = VISE_ABI_MAJOR;
         info->abi_minor = 3;
         info->name = sv("fsd-radar");
-        info->version = sv("1.1.1");
+        info->version = sv("2.0.0");
         info->author = sv("sephirods");
 
         g_state = State{};
@@ -1830,7 +2027,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
         if (host->subscribe_event) {
             host->subscribe_event(host->ctx, sv("fsd:cmd"), &on_cmd_event, nullptr, &g_state.cmd_ev_handle);
         }
-        log_msg(host, VISE_LOG_INFO, "fsd-radar: v1.1.1 loaded (hook-free radar 10 Hz + direct GPS 10 Hz + 3D traffic feed)");
+        log_msg(host, VISE_LOG_INFO, "fsd-radar: v2.0.0 loaded (hook-free chunked radar 10 Hz + direct GPS 10 Hz + 0.25s velocity tracker)");
         return VISE_OK;
     } catch (...) {
         g_state = State{};
@@ -1853,3 +2050,5 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host) {
         g_state = State{};
     }
 }
+
+#endif // !FSD_RADAR_TEST_ONLY

@@ -36,6 +36,7 @@ jobs:
           cp scripts/lib/fsd_ui.luau dist/scripts/lib/fsd_ui.luau
           cp README.md dist/README.md
           cp LICENSE dist/LICENSE
+          cp CREDITS.md dist/CREDITS.md
 
       - name: Package release archive
         run: |
@@ -60,14 +61,23 @@ jobs:
               "1. Download **\`CoilFSD-${TAG}.zip\`** below." \
               "2. Extract it directly into your VISE/LARP **\`bin\`** folder (\`plugins/fsd-radar.asi\`, \`scripts/fsd.luau\`, \`scripts/lib/fsd_ui.luau\`)." \
               "" \
-              "### What's New in ${TAG}" \
-              "- **Native Boat Autopilot (Experimental):** Switched watercraft navigation to \`TASK::_TASK_VEHICLE_SAIL_TO_COORD\` with forward/shore-avoidance flags (\`15\`)." \
-              "- **Dedicated Water HUD:** Replaces road asphalt, lane markings, traffic-light stop bar, and \`LIM/MAX\` speed sign with an open-water radar view and centered course ribbon." \
-              "- **Boat Silhouettes & Cleaner Water Radar:** Nearby boats and yachts render with boat silhouettes instead of car/truck shapes, and on-foot pedestrian icons are hidden while on water." \
-              "- **Boat Mode UI:** Hides \`Street / Cruise / Fast / Race\` labels in the widget, F1 panel, and D-pad mode notifications while driving a boat or jet ski." \
+              "### What's New" \
+              "- **Helicopter & Plane autopilot** — fly straight to your waypoint with a new dedicated sky HUD (compass, altitude, and heading)." \
+              "- **Helicopter altitude presets** — adjust cruise height on the fly (**40 / 80 / 130 / 200 m**) with \`LB + D-Pad Up/Down\` or inside **F1 → Heli Mode**." \
+              "- **Boat mode improvements** — hold **\`X\`** to disengage while cruising, plus better waypoint handling near shorelines." \
+              "- **Standby blind-spot bars** — side amber bars now show even when FSD is not engaged." \
+              "- **Smoother driving & radar** — better curve pacing, smarter stuck detection, and improved vehicle/speed tracking." \
               "" \
-              "### Known Limitation" \
-              "- Boat autopilot is still experimental and not 100% perfect in tight turns or narrow docks due to limited documentation for GTA VI \`1.0.2.1\` watercraft natives. Car driving behavior is unchanged." \
+              "### Fixes" \
+              "- Fixed the aircraft compass & heading staying stuck near North." \
+              "" \
+              "### Notes" \
+              "- Helicopters descend to **40 m** and hand control back so you can land manually; planes hand control back near the destination (**250 m**)." \
+              "- Some aircraft behaviors may still have minor quirks due to limited GTA VI \`1.0.2.1\` documentation." \
+              "- For **GTA VI \`1.0.2.1\` (VISE / LARP)**." \
+              "" \
+              "### Credits" \
+              "- Aircraft, boat, and radar improvements adapted from **[EraSoftware/AutoDriveUnlocked](https://github.com/EraSoftware/AutoDriveUnlocked)** (Polaris, MIT)." \
               > release_notes.md
             gh release create "$TAG" \
               "CoilFSD-${TAG}.zip" \

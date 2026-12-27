@@ -1,6 +1,8 @@
--- Coil FSD UI module (scripts/lib/fsd_ui.luau)
+-- Coil FSD UI module (scripts/lib/fsd_ui.luau) — v2.0.0
 -- Split out from scripts/fsd.luau to stay well under VISE's 256 KB watcher limit
 -- and Luau's 200-local register limit. Zero D3D12/DXGI hooks — renders via VISE's DX12 ImGui HUD.
+-- Credits: Coil FSD (sephirods, MIT); v2.0.0 aircraft UX concepts adapted from
+-- Polaris / EraSoftware/AutoDriveUnlocked (MIT). See CREDITS.md.
 local M = {}
 
 function M.init(B: any)
@@ -329,7 +331,7 @@ local ui_update_visuals = function()
     local fl = math.sqrt(fx * fx + fy * fy)
     if fl < 0.05 then return end
     fx, fy = fx / fl, fy / fl
-    if B.cfg.widget_enabled and (B.state.auto == 2 or (B.cfg.widget_always and B.state.car ~= nil) or B.get_ui_panel_open()) then
+    if B.state.kind ~= 4 and B.state.kind ~= 5 and B.cfg.widget_enabled and (B.state.auto == 2 or (B.cfg.widget_always and B.state.car ~= nil) or B.get_ui_panel_open()) then
         ui_sample_gps_curve(px, py, fx, fy)
     end
     ui_update_minimap_dots(px, py, pz, fx, fy)
@@ -438,7 +440,7 @@ local function ui_tab_row_count(tab: number): number
     if tab == 1 then return 7
     elseif tab == 2 then return 9
     end
-    return 10
+    return 11
 end
 
 local function ui_cycle_str_dir(cur: string, list: { string }, dir: number): string
@@ -460,6 +462,7 @@ local function ui_activate_row(tab: number, row: number, dir: number)
             if not B.cfg.on and B.state.auto ~= 0 then B.set_ask(2) end
             B.save_cfg()
         elseif row == 2 then
+            if B.state.kind == 3 then return end
             local step = if dir == 0 then 1 else dir
             local nm = ((B.get_ap_speed_mode() - 1 + step) % 4) + 1
             B.cfg.default_mode = nm
@@ -689,7 +692,7 @@ end
 local function state_rgb(sid: string): (number, number, number)
     if sid == "light" or sid == "overtake" then return 0.96, 0.62, 0.04
     elseif sid == "oncoming" then return 0.94, 0.27, 0.27
-    elseif sid == "parking" then return 0.13, 0.77, 0.37
+    elseif sid == "parking" or sid == "landing" then return 0.13, 0.77, 0.37
     elseif sid == "off" then return 0.39, 0.45, 0.55
     end
     return 0.24, 0.42, 0.88
@@ -785,7 +788,172 @@ local function draw_turn_icon(ix, iy, sz, code: number, side: number)
     end
 end
 
+local function fmt_alt_m(alt_m: number): string
+    local m = math.max(0.0, if B.is_finite(alt_m) then alt_m else 0.0)
+    if not ui_use_metric() then
+        return string.format("%.0f ft", m * 3.28084)
+    end
+    return string.format("%.0f m", m)
+end
+
+local function fmt_hdg_deg(deg: number): string
+    local d = if B.is_finite(deg) then ((deg % 360.0) + 360.0) % 360.0 else 0.0
+    local r = math.floor(d + 0.5) % 360
+    return string.format("%03d°", r)
+end
+
+local function draw_aircraft_box(ox, oy, rw, rh, is_heli: boolean)
+    local st: any = B.state
+    local alt_m = math.max(0.0, tonumber(st.alt_m) or 0.0)
+    local hdg_deg = ((tonumber(st.hdg_deg) or 0.0) % 360.0 + 360.0) % 360.0
+    local sid = B.get_ui_status_id()
+    local engaged = (B.state.auto == 2)
+    local rr, rg, rb = state_rgb(sid)
+    local hy = oy + rh * 0.42
+    local cx = ox + rw * 0.5
+
+    vise.ui.push_clip_rect(ox, oy, rw, rh)
+    -- Sky upper dome & darker ground/radar lower plane (no asphalt, lanes, cars, or peds)
+    if is_heli then
+        vise.ui.draw_rect(ox, oy, rw, rh, 0.024, 0.044, 0.078, 0.96, 14.0)
+        vise.ui.draw_rect(ox, oy, rw, hy - oy, 0.036, 0.068, 0.128, 0.95, 14.0)
+    else
+        vise.ui.draw_rect(ox, oy, rw, rh, 0.020, 0.036, 0.072, 0.96, 14.0)
+        vise.ui.draw_rect(ox, oy, rw, hy - oy, 0.032, 0.062, 0.140, 0.95, 14.0)
+    end
+    -- Subtle horizon atmosphere glow
+    vise.ui.draw_rect(ox, hy - 22.0, rw, 22.0, rr, rg, rb, 0.06, 0.0)
+    vise.ui.draw_rect(ox, hy - 8.0, rw, 8.0, rr, rg, rb, 0.12, 0.0)
+    vise.ui.draw_line(ox, hy, ox + rw, hy, 0.52, 0.72, 0.96, 0.34, 1.2)
+
+    -- Subtle receding ground grid lines below horizon for speed/depth reference
+    for i = -3, 3 do
+        if i ~= 0 then
+            vise.ui.draw_line(cx + i * 16.0, hy, cx + i * 54.0, oy + rh, 0.40, 0.58, 0.82, 0.08, 1.0)
+        end
+    end
+    for i = 1, 3 do
+        local gy = hy + (oy + rh - hy) * (i * i) / 10.5
+        vise.ui.draw_line(ox, gy, ox + rw, gy, 0.40, 0.58, 0.82, 0.09, 1.0)
+    end
+
+    -- Scrolling compass heading tape near top
+    local tape_y = oy + 18.0
+    local px_per_deg = rw / 140.0
+    local cardinals = { [0] = "N", [45] = "NE", [90] = "E", [135] = "SE", [180] = "S", [225] = "SW", [270] = "W", [315] = "NW" }
+    local base_d = math.floor((hdg_deg - 75.0) / 15.0) * 15
+    for d = base_d, base_d + 165, 15 do
+        local diff = ((d - hdg_deg + 540.0) % 360.0) - 180.0
+        if math.abs(diff) <= 68.0 then
+            local tx = cx + diff * px_per_deg
+            local dn = ((d % 360) + 360) % 360
+            local lbl = cardinals[dn]
+            local th = if lbl ~= nil then 7.0 elseif (dn % 30) == 0 then 5.0 else 3.0
+            local ta = B.clamp(1.0 - math.abs(diff) / 72.0, 0.15, 0.90)
+            vise.ui.draw_line(tx, tape_y, tx, tape_y + th, 0.78, 0.86, 0.98, ta * 0.75, if lbl ~= nil then 1.4 else 1.0)
+            if lbl ~= nil then
+                draw_text_centered(tx, tape_y - 13.0, lbl, 0.80, 0.88, 0.98, ta)
+            end
+        end
+    end
+    -- Center lubber marker
+    vise.ui.draw_line(cx - 4.0, tape_y + 10.0, cx, tape_y + 4.0, 0.38, 0.65, 0.98, 0.95, 1.5)
+    vise.ui.draw_line(cx + 4.0, tape_y + 10.0, cx, tape_y + 4.0, 0.38, 0.65, 0.98, 0.95, 1.5)
+
+    -- Forward flight-path ribbon when engaged
+    local acx, acy = cx, oy + rh * 0.68
+    if engaged then
+        local target_y = if sid == "landing" then (hy + 22.0) else (hy + 4.0)
+        vise.ui.draw_line(acx - 22.0, acy + 8.0, cx - 3.0, target_y, rr, rg, rb, 0.20, 6.0)
+        vise.ui.draw_line(acx + 22.0, acy + 8.0, cx + 3.0, target_y, rr, rg, rb, 0.20, 6.0)
+        vise.ui.draw_line(acx - 16.0, acy + 6.0, cx - 2.0, target_y, rr, rg, rb, 0.78, 1.6)
+        vise.ui.draw_line(acx + 16.0, acy + 6.0, cx + 2.0, target_y, rr, rg, rb, 0.78, 1.6)
+        vise.ui.draw_line(acx, acy - 16.0, cx, target_y, rr, rg, rb, 0.42, 1.8)
+        if sid == "landing" then
+            draw_circle_outline(cx, target_y + 4.0, 9.0, 0.13, 0.77, 0.37, 0.78, 1.4, 16)
+        end
+    end
+
+    -- Soft ground shadow directly below aircraft (fades & shrinks slightly with altitude)
+    local alt_k = B.clamp(alt_m / 120.0, 0.0, 1.0)
+    local sh_w = 24.0 * (1.0 - alt_k * 0.35)
+    local sh_y = acy + 18.0 + alt_k * 10.0
+    if sh_y < oy + rh - 24.0 then
+        vise.ui.draw_rect(acx - sh_w * 0.5, sh_y, sh_w, 5.0, 0.0, 0.0, 0.0, 0.30 * (1.0 - alt_k * 0.45), 3.0)
+    end
+
+    -- Vector aircraft silhouette
+    local er, eg, eb = if engaged then 0.38 else 0.58, if engaged then 0.65 else 0.64, if engaged then 0.98 else 0.72
+    if sid == "landing" then er, eg, eb = 0.13, 0.77, 0.37 end
+    if is_heli then
+        -- Helicopter: tail boom, horizontal stabilizer, cabin, skids, animated main rotor disc
+        vise.ui.draw_line(acx, acy + 8.0, acx, acy + 26.0, 0.86, 0.90, 0.95, 0.95, 3.0)
+        vise.ui.draw_line(acx - 7.0, acy + 23.0, acx + 7.0, acy + 23.0, er, eg, eb, 0.95, 2.0)
+        vise.ui.draw_line(acx - 10.0, acy - 7.0, acx - 10.0, acy + 11.0, 0.64, 0.70, 0.78, 0.78, 1.8)
+        vise.ui.draw_line(acx + 10.0, acy - 7.0, acx + 10.0, acy + 11.0, 0.64, 0.70, 0.78, 0.78, 1.8)
+        vise.ui.draw_rect(acx - 8.5, acy - 12.0, 17.0, 22.0, 0.90, 0.93, 0.97, 0.96, 8.0)
+        vise.ui.draw_rect_outline(acx - 8.5, acy - 12.0, 17.0, 22.0, er, eg, eb, 0.95, 8.0, 1.2)
+        vise.ui.draw_rect(acx - 5.5, acy - 9.0, 11.0, 8.5, 0.06, 0.10, 0.16, 0.88, 4.0)
+        -- Rotor disc + rotating blades
+        local ang = (B.get_now_ms() * 0.011) % (math.pi * 2.0)
+        local rlen = 25.0
+        draw_circle_outline(acx, acy - 1.0, rlen, 0.62, 0.78, 0.98, 0.22, 1.0, 24)
+        for k = 0, 1 do
+            local a = ang + k * (math.pi * 0.5)
+            local bx, by = math.cos(a) * rlen, math.sin(a) * rlen
+            vise.ui.draw_line(acx - bx, acy - 1.0 - by, acx + bx, acy - 1.0 + by, 0.94, 0.97, 1.0, 0.62, 1.5)
+        end
+        draw_circle_filled(acx, acy - 1.0, 2.8, er, eg, eb, 1.0)
+    else
+        -- Plane: swept main wings, slender fuselage, canopy, tailplane, vertical fin, wingtip nav lights
+        local wc_y = acy + 2.0
+        -- Swept wing leading/trailing silhouette
+        vise.ui.draw_line(acx, wc_y - 7.0, acx - 31.0, wc_y + 9.0, 0.88, 0.92, 0.97, 0.96, 4.2)
+        vise.ui.draw_line(acx, wc_y - 7.0, acx + 31.0, wc_y + 9.0, 0.88, 0.92, 0.97, 0.96, 4.2)
+        vise.ui.draw_line(acx, wc_y - 1.0, acx - 30.0, wc_y + 9.0, er, eg, eb, 0.75, 1.8)
+        vise.ui.draw_line(acx, wc_y - 1.0, acx + 30.0, wc_y + 9.0, er, eg, eb, 0.75, 1.8)
+        -- Tailplane
+        vise.ui.draw_line(acx, acy + 18.0, acx - 13.0, acy + 24.0, 0.84, 0.88, 0.94, 0.95, 2.8)
+        vise.ui.draw_line(acx, acy + 18.0, acx + 13.0, acy + 24.0, 0.84, 0.88, 0.94, 0.95, 2.8)
+        -- Fuselage
+        vise.ui.draw_rect(acx - 4.5, acy - 20.0, 9.0, 44.0, 0.92, 0.95, 0.98, 0.98, 4.5)
+        vise.ui.draw_rect_outline(acx - 4.5, acy - 20.0, 9.0, 44.0, er, eg, eb, 0.95, 4.5, 1.2)
+        -- Cockpit glass & dorsal tail stripe
+        vise.ui.draw_rect(acx - 2.8, acy - 13.0, 5.6, 8.0, 0.06, 0.10, 0.16, 0.90, 2.5)
+        vise.ui.draw_line(acx, acy + 14.0, acx, acy + 23.0, er, eg, eb, 0.95, 1.8)
+        -- Wingtip navigation lights (red left / green right)
+        draw_circle_filled(acx - 31.0, wc_y + 9.0, 2.0, 0.95, 0.27, 0.27, 0.95)
+        draw_circle_filled(acx + 31.0, wc_y + 9.0, 2.0, 0.13, 0.82, 0.42, 0.95)
+    end
+
+    -- Corner telemetry pills (ALT bottom-left, HDG bottom-right)
+    local alt_txt = "ALT " .. fmt_alt_m(alt_m)
+    local aw, ah = vise.ui.measure_text(alt_txt)
+    local a_bw = (if B.is_finite(aw) and aw > 0 then aw else #alt_txt * 6.5) + 10.0
+    local a_bh = (if B.is_finite(ah) and ah > 0 then ah else 14.0) + 4.0
+    local ay0 = oy + rh - 6.0 - a_bh
+    vise.ui.draw_rect(ox + 7.0, ay0, a_bw, a_bh, 0.04, 0.06, 0.10, 0.82, 5.0)
+    vise.ui.draw_text(ox + 12.0, ay0 + 2.0, alt_txt, 0.82, 0.91, 1.0, 1.0)
+
+    local hdg_txt = "HDG " .. fmt_hdg_deg(hdg_deg)
+    local hw_t, hh_t = vise.ui.measure_text(hdg_txt)
+    local h_bw = (if B.is_finite(hw_t) and hw_t > 0 then hw_t else #hdg_txt * 6.5) + 10.0
+    local h_bh = (if B.is_finite(hh_t) and hh_t > 0 then hh_t else 14.0) + 4.0
+    local hy0 = oy + rh - 6.0 - h_bh
+    local hx0 = ox + rw - 7.0 - h_bw
+    vise.ui.draw_rect(hx0, hy0, h_bw, h_bh, 0.04, 0.06, 0.10, 0.82, 5.0)
+    vise.ui.draw_text(hx0 + 5.0, hy0 + 2.0, hdg_txt, 0.72, 0.82, 0.96, 1.0)
+
+    vise.ui.pop_clip_rect()
+    vise.ui.draw_rect_outline(ox, oy, rw, rh, 1.0, 1.0, 1.0, 0.08, 14.0, 1.0)
+end
+
 local function draw_radar_box(ox, oy, rw, rh, dt: number)
+    local k = B.state.kind
+    if k == 4 or k == 5 then
+        draw_aircraft_box(ox, oy, rw, rh, k == 4)
+        return
+    end
     local EGO_PROJ_FWD = 7.0
     local PROJ_MAX_FWD = 64.0
     ui_smooth_curve_bins(dt)
@@ -1296,8 +1464,8 @@ local function draw_radar_box(ox, oy, rw, rh, dt: number)
         vise.ui.draw_line(gx0, gy0, gx1, gy1, gr, gg, gb, 0.72, 2.0)
     end
 
-    -- Blind-spot flank bars beside ego while engaged
-    if B.state.auto == 2 and B.radar_fresh() then
+    -- Blind-spot flank bars beside ego whenever radar is fresh (Standby and engaged)
+    if B.radar_fresh() then
         if B.rnum("lsb", 0.0) >= 0.5 then
             local fx0, fy0 = proj(-1.75, 3.5)
             local fx1, fy1 = proj(-1.75, 10.5)
@@ -1379,8 +1547,12 @@ vise.ui.on_hud(function()
     if B.cfg.widget_enabled and (B.state.auto == 2 or (B.cfg.widget_always and B.state.car ~= nil) or B.get_ui_panel_open()) then
         local st: any = B.state
         local s = B.cfg.widget_scale
+        local is_boat_hud = (B.state.kind == 3)
+        local is_heli_hud = (B.state.kind == 4)
+        local is_plane_hud = (B.state.kind == 5)
+        local is_air_hud = is_heli_hud or is_plane_hud
         local gps_act = B.gps_event_active()
-        local show_nav = (B.state.auto == 2 or (B.cfg.widget_always and B.state.car ~= nil)) and gps_act
+        local show_nav = (not is_air_hud) and (B.state.auto == 2 or (B.cfg.widget_always and B.state.car ~= nil)) and gps_act
         local nav_h = if show_nav then 34.0 else 0.0
         local w, h = 256.0 * s, (254.0 + nav_h) * s
         local x = if B.cfg.widget_x < 0 then (vw - w - 28.0) else B.cfg.widget_x
@@ -1419,23 +1591,36 @@ vise.ui.on_hud(function()
             draw_steering_wheel(wcx, wcy, 9.5 * s, 0.56, 0.60, 0.66, 0.90, 0.92, 0.95)
         end
 
-        local is_boat_hud = (B.state.kind == 3)
-        -- Miniature US speed limit sign (hidden on boats; min safe dimensions so 75% scale never clips)
+        local is_special_hud = is_boat_hud or is_air_hud
+        -- Miniature US speed limit sign (hidden on boats/helis/planes; min safe dimensions so 75% scale never clips)
         local lw, lh = math.max(34.0, 36.0 * s), math.max(38.0, 40.0 * s)
         local lx, ly = x + w - lw - 12.0 * s, y + 11.0 * s
-        vise.ui.push_clip_rect(x + 50.0 * s, y + 8.0 * s, math.max(10.0, (if is_boat_hud then (x + w - 12.0 * s) else lx) - (x + 54.0 * s)), 46.0 * s)
+        local air_pw = if is_air_hud then math.max(52.0, 56.0 * s) else 0.0
+        local hdr_right = if is_air_hud then (x + w - air_pw - 14.0 * s) elseif is_boat_hud then (x + w - 12.0 * s) else lx
+        vise.ui.push_clip_rect(x + 50.0 * s, y + 8.0 * s, math.max(10.0, hdr_right - (x + 54.0 * s)), 46.0 * s)
         local is_metric = ui_use_metric()
         local spd_disp = if is_metric then B.get_ui_last_speed_kmh() else (B.get_ui_last_speed_kmh() * 0.621371)
         vise.ui.draw_text(x + 54.0 * s, y + 14.0 * s, string.format(if is_metric then "%.0f km/h" else "%.0f mph", spd_disp), 1.0, 1.0, 1.0, 1.0)
         local mnames = { "Street (100%)", "Cruise (+25%)", "Fast (+55%)", "Race (max)" }
         local mlbl = if is_boat_hud
             then (if engaged then (if es then "Modo barco" else "Boat mode") else (if es then "Barco" else "Boat"))
+            elseif is_heli_hud
+            then (if engaged then (if es then "Modo heli" else "Heli mode") else "Heli")
+            elseif is_plane_hud
+            then (if engaged then (if es then "Modo avión" else "Plane mode") else (if es then "Avión" else "Plane"))
             elseif engaged then (mnames[B.clamp(B.get_ap_speed_mode(), 1, 4)] or "Fast")
             else (if es then "En espera" else "Standby")
         vise.ui.draw_text(x + 54.0 * s, y + 32.0 * s, mlbl, if engaged then 0.50 else 0.56, if engaged then 0.69 else 0.60, if engaged then 1.0 else 0.65, 1.0)
         vise.ui.pop_clip_rect()
 
-        if not is_boat_hud then
+        if is_air_hud then
+            local apx = x + w - air_pw - 12.0 * s
+            local alt_val = math.max(0.0, tonumber(st.alt_m) or 0.0)
+            vise.ui.draw_rect(apx, ly, air_pw, lh, 0.07, 0.12, 0.22, 0.90, 6.0 * s)
+            vise.ui.draw_rect_outline(apx, ly, air_pw, lh, 0.38, 0.65, 0.98, 0.45, 6.0 * s, 1.1)
+            draw_text_centered(apx + air_pw * 0.5, ly + 3.0, "ALT", 0.60, 0.78, 1.0, 1.0)
+            draw_text_centered(apx + air_pw * 0.5, ly + lh * 0.48, fmt_alt_m(alt_val), 0.95, 0.97, 1.0, 1.0)
+        elseif not is_special_hud then
             vise.ui.draw_rect(lx, ly, lw, lh, 0.96, 0.96, 0.97, 1.0, 5.0 * s)
             vise.ui.draw_rect_outline(lx, ly, lw, lh, 0.13, 0.15, 0.18, 1.0, 5.0 * s, 1.3)
             draw_text_centered(lx + lw * 0.5, ly + 3.0, if is_metric then "LIM" else "MAX", 0.08, 0.09, 0.12, 1.0)
@@ -1482,7 +1667,11 @@ vise.ui.on_hud(function()
         local rr, rg, rb = state_rgb(B.get_ui_status_id())
         local st_txt = if es then "En espera" else "Standby"
         if B.get_ui_status_id() == "cruise" then
-            st_txt = if is_boat_hud then (if es then "Navegando al marcador" else "Heading to waypoint") else (if es then "Siguiendo GPS" else "Following GPS")
+            st_txt = if is_boat_hud then (if es then "Navegando al marcador" else "Heading to waypoint")
+                elseif is_air_hud then (if es then "Volando al marcador" else "Flying to waypoint")
+                else (if es then "Siguiendo GPS" else "Following GPS")
+        elseif B.get_ui_status_id() == "air_cruise" then st_txt = if es then "Volando al marcador" else "Flying to waypoint"
+        elseif B.get_ui_status_id() == "landing" then st_txt = if es then "Aterrizando" else "Landing"
         elseif B.get_ui_status_id() == "overtake" then st_txt = if es then "Adelantando" else "Overtaking"
         elseif B.get_ui_status_id() == "hold" then st_txt = if es then "Carril libre" else "Holding lane"
         elseif B.get_ui_status_id() == "light" then st_txt = if es then "Detenido" else "Holding at light"
@@ -1537,7 +1726,7 @@ vise.ui.on_hud(function()
 
     -- 3. Standalone Coil FSD Settings Panel (F1)
     if not B.get_ui_panel_open() then return end
-    local pw, ph = 384.0, 588.0
+    local pw, ph = 384.0, 666.0
     if ui_panel_x < 0 then
         ui_panel_x = math.max(20.0, vw - pw - 28.0)
     end
@@ -1561,11 +1750,11 @@ vise.ui.on_hud(function()
 
     draw_glass(px, py, pw, ph, 22.0, alpha)
 
-    -- Header: Coil spiral + Coil FSD v1.0.1 + close key chip
+    -- Header: Coil spiral + Coil FSD v2.0.0 + close key chip
     draw_circle_filled(px + 32, py + 30, 17.0, 0.24, 0.42, 0.88, 0.22)
     draw_circle_outline(px + 32, py + 30, 17.0, 0.38, 0.65, 0.98, 0.52, 1.0, 24)
     draw_coil_spiral(px + 32, py + 30, 19.0)
-    vise.ui.draw_text(px + 58, py + 13, "Coil FSD  v1.1.1", 1.0, 1.0, 1.0, 1.0)
+    vise.ui.draw_text(px + 58, py + 13, "Coil FSD  v2.0.0", 1.0, 1.0, 1.0, 1.0)
     vise.ui.draw_text(px + 58, py + 32, "Full Self-Driving · VISE", 0.55, 0.59, 0.65, 1.0)
 
     local close_txt = vk_label(B.cfg.menu_vk)
@@ -1642,16 +1831,53 @@ vise.ui.on_hud(function()
     end
 
     if ui_tab == 1 then
-        if toggle_row(1, if es then "Activar FSD" else "Enable FSD", if es then "GPS, radar, coches, motos y barcos" else "GPS, radar, cars, bikes & boats", B.cfg.on) then
+        if ui_sel > ui_tab_row_count(1) then ui_sel = ui_tab_row_count(1) end
+        if toggle_row(1, if es then "Activar FSD" else "Enable FSD", if es then "GPS, radar, agua y aire" else "GPS, radar, water & air", B.cfg.on) then
             ui_sel = 1; ui_activate_row(1, 1, 0)
         end
-        -- Mode pills (row 2; hidden on boats since street limits/lights don't apply)
-        if B.state.kind == 3 then
+        -- Mode pills (row 2; hidden on boats, helicopters, and planes since street limits/lights don't apply)
+        local vk = B.state.kind
+        if vk == 3 then
             vise.ui.draw_rect(px + 16, ry, pw - 32, 30, 0.14, 0.56, 0.78, 0.20, 9.0)
             vise.ui.draw_rect_outline(px + 16, ry, pw - 32, 30, 0.24, 0.68, 0.90, 0.55, 9.0, 1.0)
             draw_text_centered(px + pw * 0.5, ry + 8, if es then "Modo barco · Sin modos de calle" else "Boat mode · Water navigation", 0.85, 0.94, 1.0, 1.0)
             ry += 35
             vise.ui.draw_text(px + 20, ry, if es then "Los límites y semáforos de calle no aplican en agua." else "Road speed limits and traffic lights do not apply on water.", 0.56, 0.62, 0.72, 1.0)
+            ry += 20
+        elseif vk == 4 then
+            local hs = ({ 110, 160, 210, 240 })[B.clamp(B.get_ap_speed_mode(), 1, 4)] or 160
+            local hs_s = if ui_use_metric() then string.format("%d km/h", hs) else string.format("%.0f mph", hs * 0.621371)
+            vise.ui.draw_rect(px + 16, ry, pw - 32, 30, 0.18, 0.34, 0.68, 0.24, 9.0)
+            vise.ui.draw_rect_outline(px + 16, ry, pw - 32, 30, 0.38, 0.65, 0.98, 0.58, 9.0, 1.0)
+            focus_ring(px + 14, ry - 2, pw - 28, 34, 11.0, ui_sel == 2)
+            draw_text_centered(px + pw * 0.5, ry + 8, (if es then "Modo heli · Crucero " else "Heli mode · Cruise ") .. hs_s, 0.88, 0.95, 1.0, 1.0)
+            if clicked and ui_hit(mx, my, px + 16, ry, pw - 32, 30) then ui_sel = 2; ui_activate_row(1, 2, 1) end
+            ry += 35
+            -- Altitude preset pills (40 / 80 / 130 / 200 m; live via LB + D-Pad Up/Down too)
+            local alts = { 40, 80, 130, 200 }
+            local cur_alt = tonumber(B.cfg.heli_alt) or 80
+            local apw = (pw - 32 - 12) / 4.0
+            for ai = 1, 4 do
+                local av = alts[ai]
+                local albl = if ui_use_metric() then string.format("%d m", av) else string.format("%.0f ft", av * 3.28084)
+                local active = math.abs(cur_alt - av) < 15
+                if btn(px + 16 + (ai - 1) * (apw + 4), ry, apw, 24, albl, active) then
+                    B.cfg.heli_alt = av
+                    B.save_cfg()
+                    B.emit_event("fsd:cmd", { cmd = "set_heli_alt", val = av })
+                end
+            end
+            ry += 28
+        elseif vk == 5 then
+            local ps = ({ 220, 300, 380, 450 })[B.clamp(B.get_ap_speed_mode(), 1, 4)] or 300
+            local ps_s = if ui_use_metric() then string.format("%d km/h", ps) else string.format("%.0f mph", ps * 0.621371)
+            vise.ui.draw_rect(px + 16, ry, pw - 32, 30, 0.16, 0.30, 0.72, 0.26, 9.0)
+            vise.ui.draw_rect_outline(px + 16, ry, pw - 32, 30, 0.44, 0.70, 1.0, 0.60, 9.0, 1.0)
+            focus_ring(px + 14, ry - 2, pw - 28, 34, 11.0, ui_sel == 2)
+            draw_text_centered(px + pw * 0.5, ry + 8, (if es then "Modo avión · Crucero " else "Plane mode · Cruise ") .. ps_s, 0.88, 0.95, 1.0, 1.0)
+            if clicked and ui_hit(mx, my, px + 16, ry, pw - 32, 30) then ui_sel = 2; ui_activate_row(1, 2, 1) end
+            ry += 35
+            vise.ui.draw_text(px + 20, ry, if es then "Sin límites de calle · Izq/Der cambia perfil." else "No road limits · Left/Right cycles profile.", 0.56, 0.62, 0.72, 1.0)
             ry += 20
         else
             local mpw = (pw - 32 - 12) / 4.0
@@ -1699,6 +1925,7 @@ vise.ui.on_hud(function()
         if clicked and cta_hov then
             ui_sel = 7; ui_activate_row(1, 7, 0)
         end
+        ry += 42
     elseif ui_tab == 2 then
         local function krow(row_idx: number, label, key, vk)
             local foc = (ui_sel == row_idx)
