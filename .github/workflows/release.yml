@@ -61,23 +61,15 @@ jobs:
               "1. Download **\`CoilFSD-${TAG}.zip\`** below." \
               "2. Extract it directly into your VISE **\`bin\`** folder (\`plugins/fsd-radar.asi\`, \`scripts/fsd.luau\`, \`scripts/lib/fsd_ui.luau\`)." \
               "" \
-              "### What's New" \
-              "- **Helicopter & Plane autopilot** — fly straight to your waypoint with a new dedicated sky HUD (compass, altitude, and heading)." \
-              "- **Helicopter altitude presets** — adjust cruise height on the fly (**40 / 80 / 130 / 200 m**) with \`LB + D-Pad Up/Down\` or inside **F1 → Heli Mode**." \
-              "- **Boat mode improvements** — hold **\`X\`** to disengage while cruising, plus better waypoint handling near shorelines." \
-              "- **Standby blind-spot bars** — side amber bars now show even when FSD is not engaged." \
-              "- **Smoother driving & radar** — better curve pacing, smarter stuck detection, and improved vehicle/speed tracking." \
+              "### What's New in ${TAG}" \
+              "- **Fixed Race & Fast overtaking:** Race mode now properly passes slower and stopped traffic using the oncoming lane when the radar confirms it's clear." \
+              "- **Smart overtaking toggle now controls everything:** Turning it **ON** enables active passing and stopped-car avoidance in Fast and Race (plus radar-guarded oncoming passes in Race). Turning it **OFF** switches both modes back to calmer follow-behind driving. Changes apply immediately mid-trip." \
+              "- **Fewer false pass cancels:** Stops canceling overtakes because of the car directly ahead, gentle GPS curves, or brief side/cross radar flickers." \
+              "- **Stopped-car & low-speed polish:** Keeps passing active when refreshing from a stop, and adds a centered low-speed braking guard so it stops bumping stopped cars right in front of your nose." \
+              "- **Smoother fast driving:** Dynamic corner aggressiveness in Fast and Race (calmer in sharp turns, full pace on straights) and stronger anti-drift stability while Autodrive is active." \
+              "- **Cleanup:** Removed unused legacy overtaking code and reduced unnecessary log messages." \
               "" \
-              "### Fixes" \
-              "- Fixed the aircraft compass & heading staying stuck near North." \
-              "" \
-              "### Notes" \
-              "- Helicopters descend to **40 m** and hand control back so you can land manually; planes hand control back near the destination (**250 m**)." \
-              "- Some aircraft behaviors may still have minor quirks due to limited GTA VI \`1.0.2.1\` documentation." \
               "- For **GTA VI \`1.0.2.1\` (VISE)**." \
-              "" \
-              "### Credits" \
-              "- Aircraft, boat, and radar improvements adapted from **[EraSoftware/AutoDriveUnlocked](https://github.com/EraSoftware/AutoDriveUnlocked)** (Polaris, MIT)." \
               > release_notes.md
             gh release create "$TAG" \
               "CoilFSD-${TAG}.zip" \
