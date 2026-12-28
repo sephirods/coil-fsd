@@ -1,6 +1,6 @@
 # Credits & Attribution
 
-Coil FSD v2.1.0 is licensed under the [MIT License](LICENSE).
+Coil FSD v2.3.0 is licensed under the [MIT License](LICENSE).
 
 ## Primary Authors
 
