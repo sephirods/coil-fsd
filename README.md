@@ -43,7 +43,7 @@ Drive across Vice City without touching the wheel. **Coil FSD** is a standalone 
 - **Live FSD mini-display:** shows your speed and distance automatically in **metric (`km/h`, `m`, `km`) or imperial (`mph`, `ft`, `mi`)** to match your game setting, road speed limit, upcoming turn arrow and distance, curved road lanes matched to the real street, nearby traffic scaled by real vehicle type (**cars, SUVs/pickups, trucks/buses, motorcycles, and boats/jet skis**), **on-foot pedestrians** (amber alert when stepping into your lane), brake lights, oncoming headlights, blind-spot alerts, and remaining trip distance.
 - **Instant takeover:** press gas or brake anytime and you immediately have the wheel back.
 - **Built-in settings menu (`F1`):** customize everything in-game with keyboard, controller, or mouse — in **English** or **Español**.
-- **Works on land, sea, and air:** supports cars, motorcycles (gentler anti-drift), boats & jet skis (hold `X` to disengage), helicopters (live cruise altitude presets `40 / 80 / 130 / 200 m`), and planes with a dedicated sky HUD (compass, altitude, and heading).
+- **Works on land, sea, and air:** supports cars, motorcycles (gentler anti-drift), boats & jet skis (**Cruise / Hurry / Race**, automatic docking near destination, extended 220 m boat radar that hides shoreline cars; hold `X` to disengage), helicopters (smooth approach, automatic clear-spot landing search up to 300 m, auto landing gear, live cruise altitude presets `40 / 80 / 130 / 200 m`), and planes (smooth climb, cruise, and gentle descent to 100 m before destination with **Low / Mid / High** modes and a dedicated sky HUD).
 - **Optional minimap dots:** show nearby cars directly on GTA's own minimap (off by default).
 - **Optional always-on display:** keep the FSD screen visible inside your vehicle even when no driving mode is active (off by default).
 
@@ -51,8 +51,8 @@ Drive across Vice City without touching the wheel. **Coil FSD** is a standalone 
 
 ## Quick Install
 
-1. Download **`CoilFSD-v2.1.0.zip`** from the [latest release](https://github.com/sephirods/coil-fsd/releases/latest).
-2. Extract the zip **directly into your VISE `bin` folder** (do **not** extract it into a `CoilFSD-v2.0.1/` subfolder). Your files must sit here:
+1. Download **`CoilFSD-v2.3.0.zip`** from the [latest release](https://github.com/sephirods/coil-fsd/releases/latest).
+2. Extract the zip **directly into your VISE `bin` folder** (do **not** extract it into a `CoilFSD-v2.3.0/` subfolder). Your files must sit here:
 
 ```text
 <your GTA VI / VISE folder>/
@@ -62,6 +62,8 @@ Drive across Vice City without touching the wheel. **Coil FSD** is a standalone 
     fsd.luau
     lib/
       fsd_ui.luau
+      fsd_boat.luau
+      fsd_air.luau
 ```
 
 *(If your loader uses a `bin` folder, put `plugins/` and `scripts/` inside `bin/`.)*
@@ -71,12 +73,12 @@ Drive across Vice City without touching the wheel. **Coil FSD** is a standalone 
 > **Tip:** Press **`F1`** anytime to open the Coil FSD settings panel. While the panel is open, game controls are paused so you won't accidentally honk, shoot, or turn the car.
 
 > **Troubleshooting (if `F1` does not appear):**
-> - Double-check all **3 files** are in the exact folders above (no extra subfolder from unzipping).
+> - Double-check all **5 files** are in the exact folders above (no extra subfolder from unzipping).
 > - Make sure you are on a **VISE build with working mod/plugin support** (`0.8.1+` or compatible loader such as Tequila/Vodka) and that no older autopilot mod (like `betterdriving`) is active at the same time.
-> - Open **`vise.log`** and confirm you see `fsd-radar: ready` and `Coil FSD v2.1.0 loaded`. If you report an issue, please attach **`vise.log`**.
+> - Open **`vise.log`** and confirm you see `fsd-radar: ready` and `Coil FSD v2.3.0 loaded`. If you report an issue, please attach **`vise.log`**.
 
 > **Optional — Glass Car Screen dashboard app:**
-> If you also use [Glass Car Screen](https://github.com/VantageXV/glass-car-screen), download **`CoilFSD-GlassCarScreen-v2.1.0.zip`** from the release and extract it into your `car-screen/apps/` folder (creates `car-screen/apps/coil-fsd/`). If you don't use Glass Car Screen, skip it — Coil FSD works identically without it.
+> If you also use [Glass Car Screen](https://github.com/VantageXV/glass-car-screen), download **`CoilFSD-GlassCarScreen-v2.3.0.zip`** from the release and extract it into your `car-screen/apps/` folder (creates `car-screen/apps/coil-fsd/`). If you don't use Glass Car Screen, skip it — Coil FSD works identically without it.
 >
 > *Supported Glass Car Screen vehicles (engine running):* **Benefactor Dubsta**, **Obey Animus**, **Benefactor Schafter S**, and **Enus Paragon**.
 
@@ -130,7 +132,9 @@ Every key and controller button can be remapped inside **`F1 → Controls`**.
   - `fsd:roads` (10 Hz, queried ~4 Hz): current road lane count (`PATH::GET_NTH_CLOSEST_VEHICLE_NODE_ID_WITH_HEADING`) stabilized over 6 consecutive readings.
   - `fsd:mouse` (~30 Hz while panel open): Win32 cursor & click bridge restricted to the foreground game window.
 - **`scripts/fsd.luau`** — Driving state machine built on `TASK::_TASK_VEHICLE_AUTOPILOT_TO_COORD` + `K_GPS_ROUTE`, radar-guarded `0x200` oncoming-lane toggle in Race mode, automatic visual overtake detection, traffic-light/rear reverse guards, parking, FSD-only anti-drift, and automatic blinkers.
-- **`scripts/lib/fsd_ui.luau`** — Separate UI module rendered through VISE's DX12 ImGui overlay (`vise.ui.on_hud`), keeping both scripts well under VISE's 256 KB watcher limit and Luau's 200-local register limit. Optional minimap-only dots use GTA VI's native person-dot blip style (`0x811F9939`) with 8-byte `REMOVE_BLIP` cleanup.
+- **`scripts/lib/fsd_ui.luau`** — Separate UI module rendered through VISE's DX12 ImGui overlay (`vise.ui.on_hud`), keeping scripts well under VISE's 256 KB watcher limit and Luau's 200-local register limit. Optional minimap-only dots use GTA VI's native person-dot blip style (`0x811F9939`) with 8-byte `REMOVE_BLIP` cleanup.
+- **`scripts/lib/fsd_boat.luau`** — Dedicated boat & jet ski navigation module with GPS cruise, automatic docking within 80 m, and 3 speed modes (**Cruise**, **Hurry**, **Race**).
+- **`scripts/lib/fsd_air.luau`** — Dedicated helicopter & plane autopilot module: smooth heli deceleration approach, clear-spot landing search (up to 300 m with road/occupancy/3D-volume checks and safe hover handoff), and 3-phase plane flight (**climb → cruise → gentle descent to 100 m**).
 
 ### Build from Source
 

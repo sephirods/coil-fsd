@@ -474,9 +474,14 @@ local function ui_activate_row(tab: number, row: number, dir: number)
             if not B.cfg.on and B.state.auto ~= 0 then B.set_ask(2) end
             B.save_cfg()
         elseif row == 2 then
-            if B.state.kind == 3 then return end
             local step = if dir == 0 then 1 else dir
-            local nm = ((B.get_ap_speed_mode() - 1 + step) % 4) + 1
+            local nm
+            if B.state.kind == 3 then
+                local cur_b = math.min(B.get_ap_speed_mode(), 3)
+                nm = ((cur_b - 1 + step) % 3) + 1
+            else
+                nm = ((B.get_ap_speed_mode() - 1 + step) % 4) + 1
+            end
             B.cfg.default_mode = nm
             B.set_ap_speed_mode(nm)
             if B.state.auto == 2 then B.set_ap_pace_changed(true) end
@@ -969,10 +974,14 @@ local function draw_radar_box(ox, oy, rw, rh, dt: number)
         draw_aircraft_box(ox, oy, rw, rh, k == 4)
         return
     end
-    local EGO_PROJ_FWD = 7.0
-    local PROJ_MAX_FWD = 64.0
-    ui_smooth_curve_bins(dt)
     local is_boat = (B.state.kind == 3)
+    local EGO_PROJ_FWD = if is_boat then 24.0 else 7.0
+    local PROJ_MAX_FWD = if is_boat then 220.0 else 64.0
+    local vis_min_fwd = if is_boat then -25.0 else -4.0
+    local vis_max_fwd = if is_boat then 220.0 else 65.0
+    local vis_max_lat = if is_boat then 55.0 else 10.5
+    local lat_scale = if is_boat then 18.8 else 3.6
+    ui_smooth_curve_bins(dt)
     vise.ui.push_clip_rect(ox, oy, rw, rh)
     if is_boat then
         vise.ui.draw_rect(ox, oy, rw, rh, 0.025, 0.055, 0.095, 0.96, 14.0)
@@ -994,7 +1003,7 @@ local function draw_radar_box(ox, oy, rw, rh, dt: number)
         local by = oy + rh - 10.0
         local y = by - p * (by - hy)
         local s = B.clamp(1.0 - p * 0.78, 0.22, 1.08)
-        local x = ox + rw * 0.5 + (lat_m / 3.6) * (rw * 0.17) * s
+        local x = ox + rw * 0.5 + (lat_m / lat_scale) * (rw * 0.17) * s
         return x, y, s
     end
 
@@ -1007,7 +1016,7 @@ local function draw_radar_box(ox, oy, rw, rh, dt: number)
             if type(c) == "table" and #c >= 6 then
                 local fwd = tonumber(c[1]) or 0
                 local lat = tonumber(c[2]) or 0
-                if fwd >= -4.0 and fwd <= 65.0 and math.abs(lat) <= 10.5 then
+                if fwd >= vis_min_fwd and fwd <= vis_max_fwd and math.abs(lat) <= vis_max_lat then
                     if fwd > 0.0 then
                         table.insert(ahead_cars, c)
                         if (tonumber(c[5]) or 0) == 1 then lead_fwd = fwd end
@@ -1129,15 +1138,16 @@ local function draw_radar_box(ox, oy, rw, rh, dt: number)
     end
 
     if is_boat then
-        -- Open-water wave bands instead of car asphalt & lane markings.
-        local s_w = -ui_scroll
-        while s_w < road_max_s do
+        -- Open-water wave bands spanning the extended 220 m × ±55 m boat radar box.
+        local wave_step = 24.0
+        local s_w = -(ui_scroll % wave_step)
+        while s_w < 196.0 do
             if s_w >= 0.0 then
-                local wx0, wy0, wsc = proj(-10.5, s_w + EGO_PROJ_FWD)
-                local wx1, wy1 = proj(10.5, s_w + EGO_PROJ_FWD)
+                local wx0, wy0, wsc = proj(-vis_max_lat, s_w + EGO_PROJ_FWD)
+                local wx1, wy1 = proj(vis_max_lat, s_w + EGO_PROJ_FWD)
                 vise.ui.draw_line(wx0, wy0, wx1, wy1, 0.24, 0.62, 0.84, 0.13, 1.0 + 0.5 * wsc)
             end
-            s_w += 10.0
+            s_w += wave_step
         end
     else
     -- Build asphalt strips & lane markings around ego lane (0.0).
@@ -1416,7 +1426,7 @@ local function draw_radar_box(ox, oy, rw, rh, dt: number)
         local fwd, lat, hw = tonumber(c[1]) or 0, tonumber(c[2]) or 0, tonumber(c[3]) or 1.0
         local dir, lead, blk = tonumber(c[4]) or 0, tonumber(c[5]) or 0, tonumber(c[6]) or 0
         local hl = tonumber(c[7]) or 2.4
-        local draw_fwd = B.clamp(fwd + EGO_PROJ_FWD, 1.4, 62.0)
+        local draw_fwd = B.clamp(fwd + EGO_PROJ_FWD, 1.4, if is_boat then 215.0 else 62.0)
         if dir == -1 then
             draw_car(lat, draw_fwd, hw, 0.68, 0.28, 0.28, 0.94, 0.27, 0.27, false, blk, true, false, hl, is_boat)
         elseif lead == 1 then
@@ -1853,11 +1863,28 @@ vise.ui.on_hud(function()
         -- Mode pills (row 2; hidden on boats, helicopters, and planes since street limits/lights don't apply)
         local vk = B.state.kind
         if vk == 3 then
-            vise.ui.draw_rect(px + 16, ry, pw - 32, 30, 0.14, 0.56, 0.78, 0.20, 9.0)
-            vise.ui.draw_rect_outline(px + 16, ry, pw - 32, 30, 0.24, 0.68, 0.90, 0.55, 9.0, 1.0)
-            draw_text_centered(px + pw * 0.5, ry + 8, if es then "Modo barco · Sin modos de calle" else "Boat mode · Water navigation", 0.85, 0.94, 1.0, 1.0)
+            local bmode = B.clamp(B.get_ap_speed_mode(), 1, 3)
+            local bpw = (pw - 32 - 8) / 3.0
+            local bnames = if es then { "Paseo", "Hurry", "Race" } else { "Cruise", "Hurry", "Race" }
+            focus_ring(px + 14, ry - 2, pw - 28, 34, 11.0, ui_sel == 2)
+            for bm = 1, 3 do
+                if btn(px + 16 + (bm - 1) * (bpw + 4), ry, bpw, 30, bnames[bm], bmode == bm) then
+                    ui_sel = 2; B.cfg.default_mode = bm; B.set_ap_speed_mode(bm)
+                    if B.state.auto == 2 then B.set_ap_pace_changed(true) end
+                    B.save_cfg()
+                end
+            end
             ry += 35
-            vise.ui.draw_text(px + 20, ry, if es then "Los límites y semáforos de calle no aplican en agua." else "Road speed limits and traffic lights do not apply on water.", 0.56, 0.62, 0.72, 1.0)
+            local bdescs = if es then {
+                if ui_use_metric() then "Paseo: ~54 km/h · atraque suave en los últimos 80 m" else "Paseo: ~34 mph · atraque suave en los últimos 80 m",
+                if ui_use_metric() then "Hurry: ~80 km/h · atraque suave en los últimos 80 m" else "Hurry: ~50 mph · atraque suave en los últimos 80 m",
+                "Race: velocidad máxima de la IA · atraque suave en los últimos 80 m",
+            } else {
+                if ui_use_metric() then "Cruise: ~54 km/h · gentle docking within 80 m" else "Cruise: ~34 mph · gentle docking within 80 m",
+                if ui_use_metric() then "Hurry: ~80 km/h · gentle docking within 80 m" else "Hurry: ~50 mph · gentle docking within 80 m",
+                "Race: AI max speed · gentle docking within 80 m",
+            }
+            vise.ui.draw_text(px + 20, ry, bdescs[bmode], 0.56, 0.62, 0.72, 1.0)
             ry += 20
         elseif vk == 4 then
             local hs = ({ 110, 160, 210, 240 })[B.clamp(B.get_ap_speed_mode(), 1, 4)] or 160
@@ -1884,15 +1911,28 @@ vise.ui.on_hud(function()
             end
             ry += 28
         elseif vk == 5 then
-            local ps = ({ 220, 300, 380, 450 })[B.clamp(B.get_ap_speed_mode(), 1, 4)] or 300
-            local ps_s = if ui_use_metric() then string.format("%d km/h", ps) else string.format("%.0f mph", ps * 0.621371)
-            vise.ui.draw_rect(px + 16, ry, pw - 32, 30, 0.16, 0.30, 0.72, 0.26, 9.0)
-            vise.ui.draw_rect_outline(px + 16, ry, pw - 32, 30, 0.44, 0.70, 1.0, 0.60, 9.0, 1.0)
+            local pmode = B.clamp(B.get_ap_speed_mode(), 1, 3)
+            local ppw = (pw - 32 - 8) / 3.0
+            local pnames = { "Low", "Mid", "High" }
             focus_ring(px + 14, ry - 2, pw - 28, 34, 11.0, ui_sel == 2)
-            draw_text_centered(px + pw * 0.5, ry + 8, (if es then "Modo avión · Crucero " else "Plane mode · Cruise ") .. ps_s, 0.88, 0.95, 1.0, 1.0)
-            if clicked and ui_hit(mx, my, px + 16, ry, pw - 32, 30) then ui_sel = 2; ui_activate_row(1, 2, 1) end
+            for pm = 1, 3 do
+                if btn(px + 16 + (pm - 1) * (ppw + 4), ry, ppw, 30, pnames[pm], pmode == pm) then
+                    ui_sel = 2; B.cfg.default_mode = pm; B.set_ap_speed_mode(pm)
+                    if B.state.auto == 2 then B.set_ap_pace_changed(true) end
+                    B.save_cfg()
+                end
+            end
             ry += 35
-            vise.ui.draw_text(px + 20, ry, if es then "Sin límites de calle · Izq/Der cambia perfil." else "No road limits · Left/Right cycles profile.", 0.56, 0.62, 0.72, 1.0)
+            local pdescs = if es then {
+                "Low: vuelo tranquilo · descenso suave a 100 m",
+                "Mid: crucero equilibrado · descenso suave a 100 m",
+                "High: velocidad máxima · descenso suave a 100 m",
+            } else {
+                "Low: relaxed cruise · smooth descent to 100 m",
+                "Mid: balanced cruise · smooth descent to 100 m",
+                "High: top speed · smooth descent to 100 m",
+            }
+            vise.ui.draw_text(px + 20, ry, pdescs[pmode], 0.56, 0.62, 0.72, 1.0)
             ry += 20
         else
             local mpw = (pw - 32 - 12) / 4.0

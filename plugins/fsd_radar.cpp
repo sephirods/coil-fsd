@@ -513,10 +513,13 @@ constexpr std::uint64_t kGetLightsStateNative = 0x67AB7A0838693A63ull;
 constexpr std::uint32_t kLightIndicatorLeft = 0xE91D4563u;
 constexpr std::uint32_t kLightIndicatorRight = 0xF9C8D7FCu;
 
-// Verified GTA VI 1.0.2.1 vehicle dimension natives.
+// Verified GTA VI 1.0.2.1 vehicle dimension & watercraft classification natives.
 constexpr std::uint64_t kGetEntityModelNative = 0x6DEF2C9A2589560Cull;
 constexpr std::uint64_t kGetModelDimensionsNative = 0x2FAB58182347222Aull;
 constexpr std::uint64_t kGetEntityLocalBBoxNative = 0x5BEB396E809C3855ull;
+constexpr std::uint64_t kIsThisModelABoatNative = 0xA48BC4EA86630383ull;
+constexpr std::uint64_t kIsThisModelAJetskiNative = 0xB9874E62FB539C94ull;
+constexpr int kMaxBoatKindLookupsPerScan = 12;
 
 constexpr float kDefaultHalfLenM = 2.4f;
 constexpr float kDefaultHalfWidM = 1.0f;
@@ -543,6 +546,12 @@ constexpr std::size_t kMaxVisCars = 16u;
 constexpr float kVisMinFwdM = -4.0f;
 constexpr float kVisMaxFwdM = 65.0f;
 constexpr float kVisMaxAbsLatM = 10.5f;
+constexpr std::size_t kBoatMaxVis = 32u;
+constexpr float kBoatMaxRadiusM = 235.0f;
+constexpr float kBoatVisMinFwdM = -25.0f;
+constexpr float kBoatVisMaxFwdM = 220.0f;
+constexpr float kBoatVisMaxAbsLatM = 55.0f;
+constexpr float kBoatMaxDzM = 8.0f;
 
 constexpr std::size_t kMinHostSize = offsetof(vise_host_api_v1, subscribe_event) + sizeof(void*);
 
@@ -757,6 +766,12 @@ struct GpsCache {
     std::vector<Vec3> local_cands;
 };
 
+struct EntWaterKind {
+    std::uintptr_t ent = 0;
+    int is_water = -1; // -1 unknown, 0 land/air/other, 1 boat/jetski
+    std::uint64_t stamp = 0;
+};
+
 struct State {
     const vise_host_api_v1* host = nullptr;
     vise_handle_t tick_handle{};
@@ -777,6 +792,7 @@ struct State {
     double scan_clock = 0.0;
     std::uint64_t frame_stamp = 0;
     bool panel_open = false;
+    bool is_boat = false;
     bool prev_lmb = false;
     std::unique_ptr<CarScreen> car_screen;
     bool gcs_started = false;
@@ -787,6 +803,10 @@ struct State {
     std::unordered_map<std::uint32_t, TrackedVeh> prev;
     std::unordered_map<std::uint32_t, VehDims> ent_dims;
     std::unordered_map<std::uint64_t, VehDims> model_dims;
+    std::unordered_map<std::uint32_t, EntWaterKind> ent_is_water;
+    std::unordered_map<std::uint64_t, int> model_is_water;
+    bool logged_boat_kind_fail = false;
+    double boat_filter_log_at = 0.0;
     std::vector<std::uint32_t> flags_buf;
     std::vector<std::uint8_t> veh_pool_buf;
     std::vector<std::uint32_t> ped_flags_buf;
@@ -1085,6 +1105,75 @@ VehDims get_vehicle_dims(std::uint32_t eid, std::uintptr_t ent, int& lookups_lef
     ++g_state.dims_fails;
     g_state.ent_dims[eid] = fallback;
     return fallback;
+}
+
+// Returns 1 if entity is a boat/jetski, 0 if land/air/other, -1 if not yet resolved or native unavailable.
+int get_is_watercraft(std::uint32_t eid, std::uintptr_t ent, int& lookups_left) noexcept {
+    auto it = g_state.ent_is_water.find(eid);
+    if (it != g_state.ent_is_water.end() && it->second.ent == ent) {
+        it->second.stamp = g_state.frame_stamp;
+        return it->second.is_water;
+    }
+    if (!g_state.host || !g_state.has_natives || !g_state.script_handle_fn || ent < 0x10000u || lookups_left <= 0) {
+        return -1;
+    }
+    --lookups_left;
+    std::uint64_t handle[2] = {0u, 0u};
+    g_state.script_handle_fn(reinterpret_cast<void*>(ent), handle, 2);
+    if (handle[0] == 0u && handle[1] == 0u) return -1;
+
+    vise_native_ctx_v1 mctx{};
+    mctx.size = sizeof(mctx);
+    mctx.arg_count = 2u;
+    mctx.args[0] = handle[0];
+    mctx.args[1] = handle[1];
+    const vise_status_t mst = g_state.host->invoke_native(g_state.host->ctx, kGetEntityModelNative, &mctx);
+    if (mst != VISE_OK || mctx.return_count < 1u || mctx.returns[0] == 0u) {
+        if (!g_state.logged_boat_kind_fail) {
+            g_state.logged_boat_kind_fail = true;
+            char msg[160];
+            std::snprintf(msg, sizeof(msg), "fsd-radar: boat filter GET_ENTITY_MODEL failed st=%d ret=%u",
+                          static_cast<int>(mst), static_cast<unsigned>(mctx.return_count));
+            log_msg(g_state.host, VISE_LOG_WARN, msg);
+        }
+        return -1;
+    }
+    const std::uint64_t model_hash = mctx.returns[0];
+    auto mit = g_state.model_is_water.find(model_hash);
+    if (mit != g_state.model_is_water.end()) {
+        g_state.ent_is_water[eid] = EntWaterKind{ent, mit->second, g_state.frame_stamp};
+        return mit->second;
+    }
+
+    auto query_model_bool = [&](std::uint64_t native_hash, const char* label, bool& out_val) noexcept -> bool {
+        vise_native_ctx_v1 ctx{};
+        ctx.size = sizeof(ctx);
+        ctx.arg_count = 1u;
+        ctx.args[0] = model_hash;
+        const vise_status_t st = g_state.host->invoke_native(g_state.host->ctx, native_hash, &ctx);
+        if (st != VISE_OK || ctx.return_count < 1u) {
+            if (!g_state.logged_boat_kind_fail) {
+                g_state.logged_boat_kind_fail = true;
+                char msg[180];
+                std::snprintf(msg, sizeof(msg), "fsd-radar: boat filter %s failed st=%d ret=%u",
+                              label, static_cast<int>(st), static_cast<unsigned>(ctx.return_count));
+                log_msg(g_state.host, VISE_LOG_WARN, msg);
+            }
+            return false;
+        }
+        out_val = (ctx.returns[0] & 0xFFu) != 0u;
+        return true;
+    };
+
+    bool is_boat = false;
+    bool is_jetski = false;
+    if (!query_model_bool(kIsThisModelABoatNative, "IS_THIS_MODEL_A_BOAT", is_boat)) return -1;
+    if (!is_boat && !query_model_bool(kIsThisModelAJetskiNative, "IS_THIS_MODEL_A_JETSKI", is_jetski)) return -1;
+
+    const int kind = (is_boat || is_jetski) ? 1 : 0;
+    g_state.model_is_water[model_hash] = kind;
+    g_state.ent_is_water[eid] = EntWaterKind{ent, kind, g_state.frame_stamp};
+    return kind;
 }
 
 float update_speed(std::uint32_t id, std::uintptr_t ent, const float pos[3], double now) noexcept {
@@ -1893,6 +1982,8 @@ void scan_vehicles(double dt) noexcept {
             g_state.logged_in_veh = false;
             g_state.prev.clear();
             g_state.ent_dims.clear();
+            g_state.ent_is_water.clear();
+            g_state.boat_filter_log_at = 0.0;
             g_state.road_has_last = false;
             g_state.road_acc = 1.0;
             g_state.gps.valid = false;
@@ -1972,7 +2063,16 @@ void scan_vehicles(double dt) noexcept {
     std::vector<VehFootprint> veh_boxes;
     veh_boxes.reserve(64);
 
-    const float max_r2 = kMaxRadiusM * kMaxRadiusM;
+    const bool boat_mode = g_state.is_boat;
+    int boat_kind_lookups_left = boat_mode ? kMaxBoatKindLookupsPerScan : 0;
+    int boat_filtered_cnt = 0;
+    int boat_pending_cnt = 0;
+    const float eff_max_r = boat_mode ? kBoatMaxRadiusM : kMaxRadiusM;
+    const float max_r2 = eff_max_r * eff_max_r;
+    const float vis_min_fwd = boat_mode ? kBoatVisMinFwdM : kVisMinFwdM;
+    const float vis_max_fwd = boat_mode ? kBoatVisMaxFwdM : kVisMaxFwdM;
+    const float vis_max_lat = boat_mode ? kBoatVisMaxAbsLatM : kVisMaxAbsLatM;
+    const std::size_t max_vis = boat_mode ? kBoatMaxVis : kMaxVisCars;
     for (std::uint32_t i = 0; i < pool.count; ++i) {
         if (!slot_used(g_state.flags_buf[i], pool.mask)) continue;
         const std::uintptr_t ent = pool.storage + static_cast<std::uintptr_t>(i) * pool.size;
@@ -1992,7 +2092,7 @@ void scan_vehicles(double dt) noexcept {
         const float lat = dx * my_right[0] + dy * my_right[1];
         // Pitch-compensated vertical delta eliminates overpass/underpass phantom radar hits.
         const float dz_rel = dz - fwd * my_fwd_slope;
-        const float max_dz = (std::fabs(fwd) > kMaxDzFarDistM) ? kMaxDzFarM : kMaxDzNearM;
+        const float max_dz = boat_mode ? kBoatMaxDzM : ((std::fabs(fwd) > kMaxDzFarDistM) ? kMaxDzFarM : kMaxDzNearM);
         if (std::fabs(dz_rel) > max_dz) continue;
         std::uint32_t eid = 0;
         std::memcpy(&eid, slot + kEntityIdOff, sizeof(eid));
@@ -2071,8 +2171,19 @@ void scan_vehicles(double dt) noexcept {
             }
         }
 
-        if (fwd >= kVisMinFwdM && fwd <= kVisMaxFwdM && std::fabs(lat) <= kVisMaxAbsLatM) {
-            vis.push_back(VisCar{fwd, lat, o_dims.half_wid, o_dims.half_len, dir, 0, 0, ent});
+        if (fwd >= vis_min_fwd && fwd <= vis_max_fwd && std::fabs(lat) <= vis_max_lat) {
+            if (boat_mode) {
+                const int wkind = get_is_watercraft(eid, ent, boat_kind_lookups_left);
+                if (wkind == 1) {
+                    vis.push_back(VisCar{fwd, lat, o_dims.half_wid, o_dims.half_len, dir, 0, 0, ent});
+                } else if (wkind == 0) {
+                    ++boat_filtered_cnt;
+                } else {
+                    ++boat_pending_cnt;
+                }
+            } else {
+                vis.push_back(VisCar{fwd, lat, o_dims.half_wid, o_dims.half_len, dir, 0, 0, ent});
+            }
         }
         if (fwd >= -8.0f && fwd <= 50.0f && std::fabs(lat) <= 14.0f) {
             veh_boxes.push_back(VehFootprint{fwd, lat, o_hl_proj + 0.35f, o_hw_proj + 0.30f});
@@ -2095,15 +2206,15 @@ void scan_vehicles(double dt) noexcept {
     std::sort(vis.begin(), vis.end(), [](const VisCar& a, const VisCar& b) {
         return (a.fwd * a.fwd + a.lat * a.lat) < (b.fwd * b.fwd + b.lat * b.lat);
     });
-    if (vis.size() > kMaxVisCars) {
+    if (vis.size() > max_vis) {
         if (ahead_ent != 0u) {
-            auto lead_it = std::find_if(vis.begin() + static_cast<std::ptrdiff_t>(kMaxVisCars), vis.end(),
+            auto lead_it = std::find_if(vis.begin() + static_cast<std::ptrdiff_t>(max_vis), vis.end(),
                                         [ahead_ent](const VisCar& c) { return c.ent == ahead_ent; });
             if (lead_it != vis.end()) {
-                std::swap(vis[kMaxVisCars - 1u], *lead_it);
+                std::swap(vis[max_vis - 1u], *lead_it);
             }
         }
-        vis.resize(kMaxVisCars);
+        vis.resize(max_vis);
     }
 
     for (auto& c : vis) {
@@ -2117,6 +2228,17 @@ void scan_vehicles(double dt) noexcept {
             it = (g_state.frame_stamp - it->second.stamp > 20u) ? g_state.prev.erase(it) : std::next(it);
         for (auto it = g_state.ent_dims.begin(); it != g_state.ent_dims.end();)
             it = (g_state.frame_stamp - it->second.stamp > 60u) ? g_state.ent_dims.erase(it) : std::next(it);
+        for (auto it = g_state.ent_is_water.begin(); it != g_state.ent_is_water.end();)
+            it = (g_state.frame_stamp - it->second.stamp > 60u) ? g_state.ent_is_water.erase(it) : std::next(it);
+    }
+
+    if (boat_mode && (boat_filtered_cnt > 0 || boat_pending_cnt > 0) && now >= g_state.boat_filter_log_at) {
+        g_state.boat_filter_log_at = now + 5.0;
+        char msg[160];
+        std::snprintf(msg, sizeof(msg), "fsd-radar: boat_filter kept=%u hidden_land=%d pending=%d cached_models=%u",
+                      static_cast<unsigned>(vis.size()), boat_filtered_cnt, boat_pending_cnt,
+                      static_cast<unsigned>(g_state.model_is_water.size()));
+        log_msg(g_state.host, VISE_LOG_INFO, msg);
     }
 
     // Read nearby on-foot pedestrians from verified 1.0.2.1 ped pool (zero hooks, zero writes).
@@ -2150,7 +2272,7 @@ void scan_vehicles(double dt) noexcept {
                 const float lat = dx * my_right[0] + dy * my_right[1];
                 if (fwd < kPedMinFwdM || fwd > kPedMaxFwdM || std::fabs(lat) > kPedMaxAbsLatM) continue;
                 const float dz_rel = dz - fwd * my_fwd_slope;
-                const float max_dz = (std::fabs(fwd) > kMaxDzFarDistM) ? kMaxDzFarM : kMaxDzNearM;
+                const float max_dz = boat_mode ? kBoatMaxDzM : ((std::fabs(fwd) > kMaxDzFarDistM) ? kMaxDzFarM : kMaxDzNearM);
                 if (std::fabs(dz_rel) > max_dz) continue;
                 // Skip pedestrians seated inside any nearby vehicle (including ego car footprint).
                 if (std::fabs(fwd) <= my_dims.half_len + 0.35f && std::fabs(lat) <= my_dims.half_wid + 0.30f) continue;
@@ -2240,6 +2362,8 @@ void VISE_CALL on_hud_event(void* /*user*/, vise_str_view_t /*name*/, vise_str_v
     if (!payload.data || payload.len == 0u || payload.len > kGcsMaxCachedJsonBytes) return;
     std::string s(payload.data, payload.len);
     if (radar_math::is_single_line_json_obj(s, kGcsMaxCachedJsonBytes)) {
+        g_state.is_boat = (s.find("\"kind\":3") != std::string::npos) ||
+                          (s.find("\"kind\": 3") != std::string::npos);
         g_state.gcs_last_hud = std::move(s);
     }
 }

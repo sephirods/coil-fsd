@@ -1,4 +1,4 @@
--- Coil FSD v2.2.0 — Standalone Full Self-Driving script for GTA VI 1.0.2.1 (VISE Luau)
+-- Coil FSD v2.3.0 — Standalone Full Self-Driving script for GTA VI 1.0.2.1 (VISE Luau)
 -- Pairs with plugins/fsd-radar.asi ("fsd:radar", "fsd:hud", "fsd:toast", "fsd:cmd").
 --
 -- Attribution:
@@ -16,7 +16,7 @@
 --   * Automatic turn signals, anticipatory turn braking, kinematic queue stopping
 --   * Targeted traffic-light & rear reverse guard, garage-friendly arrival parking
 --   * FSD-only anti-drift steadying (cars full, bikes half, auto-off on exit/park)
---   * Boat navigation (SAIL_TO_COORD flags=15 + water snapping), Heli & Plane autopilot
+--   * Boat navigation (fsd_boat.luau: GPS cruise, docking, 3 speed modes), Heli & Plane autopilot (fsd_air.luau)
 --   * Differentiated stuck.Watch, optional user-only trip skip, pause detection, clean unload
 --   * Live EN/ES UI state & optional Coil FSD-style toasts + in-game rebindable inputs
 
@@ -36,7 +36,6 @@ local PARK_TRIGGER_DIST = 28.0 -- meters from waypoint to switch from driving to
 local PARK_SPEED = 8.0 -- m/s (~29 km/h) while parking
 -- Kerosene 1.0.2.1 GPS-route cruise flag + recovery constants
 local K_GPS_ROUTE = 0x4000000 -- TASK_VEHICLE_DRIVE_WANDER flag that follows the player's active GPS route
-local BOAT_MISSION_GOTO = 4
 local AP_BOAT_ARRIVE_DIST = 25.0
 local AP_SLOW_ZONE_DIST = 80.0
 local AP_SLOW_ZONE_SPEED = 11.1 -- ~40 km/h
@@ -51,10 +50,12 @@ local ROAD_SEARCH_DIRS = 8
 -- Coil FSD v2.0.0 constants & helpers (single local table to stay well under Luau's 200-local limit).
 -- Adapted from Polaris / EraSoftware/AutoDriveUnlocked (MIT).
 local V2: { [string]: any } = {
+    BOAT_SPEEDS = { 15.0, 22.2, 60.0, 60.0 }, -- 54 km/h, 80 km/h, boat max (Race)
     HELI_SPEEDS = { 30.6, 44.4, 58.3, 66.7 }, -- 110, 160, 210, 240 km/h
-    PLANE_SPEEDS = { 61.1, 83.3, 105.6, 125.0 }, -- 220, 300, 380, 450 km/h
+    PLANE_SPEEDS = { 61.1, 83.3, 125.0, 125.0 }, -- Low, Mid, High (plane max)
+    MODE_NAMES_BOAT = { "Boat Cruise (54 km/h)", "Boat Hurry (80 km/h)", "Boat Race (max)", "Boat Race (max)" },
     MODE_NAMES_HELI = { "Heli 110 km/h", "Heli 160 km/h", "Heli 210 km/h", "Heli 240 km/h" },
-    MODE_NAMES_PLANE = { "Plane 220 km/h", "Plane 300 km/h", "Plane 380 km/h", "Plane 450 km/h" },
+    MODE_NAMES_PLANE = { "Plane Low", "Plane Mid", "Plane High", "Plane High" },
     HELI_ARRIVE_DIST = 60.0,
     PLANE_ARRIVE_DIST = 250.0,
     HELI_CRUISE_ALT = 80.0,
@@ -62,7 +63,7 @@ local V2: { [string]: any } = {
     PLANE_CRUISE_ALT = 200.0,
     HELI_LAND_TIMEOUT_MS = 45000.0,
     MISSION_GOTO = 4,
-    MISSION_LAND = 20,
+    MISSION_LAND = 17, -- 1.0.2.1 LAND at coord (18=LAND_AND_WAIT, 19=CRASH, 20=PULL_OVER)
     PLANE_MIN_AIRBORNE_M = 15.0,
     WATER_RADII = { 25.0, 50.0, 90.0, 140.0, 200.0, 300.0, 450.0, 700.0 },
     WATER_DIRS = 12,
@@ -494,7 +495,7 @@ local state = {
     air_land_started_ms = 0.0,
     boat_x_hold_ms = 0.0,
     boat_find_water = false,
-    water_buf = buffer.create(4),
+    water_buf = buffer.create(16),
     prev_road_cap = -1.0,
     ease_drop_until_ms = 0.0,
     stuck = {
@@ -653,17 +654,17 @@ local function ap_road_cap_for(veh: string?, mode: number): number?
 end
 
 local function ap_live_pace(veh: string?, mode: number): number
-    if state.kind == 4 then
+    if state.kind == 3 then
+        return V2.BOAT_SPEEDS[mode] or 60.0
+    elseif state.kind == 4 then
         return V2.HELI_SPEEDS[mode] or 44.4
     elseif state.kind == 5 then
         return V2.PLANE_SPEEDS[mode] or 83.3
     end
     local pace = AP_MODE_SPEEDS[mode] or 35.0
-    if state.kind ~= 3 then
-        local cap = ap_road_cap_for(veh, mode)
-        if cap ~= nil then
-            pace = clamp(cap, 5.5, 58.0)
-        end
+    local cap = ap_road_cap_for(veh, mode)
+    if cap ~= nil then
+        pace = clamp(cap, 5.5, 58.0)
     end
     if ap_slow_zone and pace > AP_SLOW_ZONE_SPEED then
         return AP_SLOW_ZONE_SPEED
@@ -674,7 +675,7 @@ end
 -- v2.0.0 helper methods attached to V2 (adapted from Polaris / EraSoftware/AutoDriveUnlocked, MIT).
 V2.mode_label = function(kind: number, mode: number): string
     if kind == 3 then
-        return "Boat mode"
+        return V2.MODE_NAMES_BOAT[mode] or "Boat mode"
     elseif kind == 4 then
         return V2.MODE_NAMES_HELI[mode] or "Heli mode"
     elseif kind == 5 then
@@ -738,67 +739,27 @@ V2.probe_ground_z = function(x: number, y: number, probe_z: number): (boolean, n
     return false, 0.0, 1.0
 end
 
-V2.water_at = function(x: number, y: number, fallback_z: number): (boolean, number)
-    if missing["WATER::GET_WATER_HEIGHT_NO_WAVES"] then
-        return false, 0.0
-    end
-    local ok_hz, gz = try_call("PATH::GET_APPROX_HEIGHT_FOR_POINT", "f32,f32->f32", x, y)
-    local known = ok_hz and is_finite(gz) and gz > -200.0 and gz < 3000.0
-    local probe_z = (if known then gz else fallback_z) + 40.0
-    local st: any = state
-    buffer.writef32(st.water_buf, 0, -9999.0)
-    local ok_w, has_w = try_call("WATER::GET_WATER_HEIGHT_NO_WAVES", "v3,buf->b", x, y, probe_z, st.water_buf)
-    if not ok_w or has_w ~= true then
-        return false, 0.0
-    end
-    local water_z = buffer.readf32(st.water_buf, 0)
-    if not is_finite(water_z) or water_z < -200.0 or water_z > 2000.0 then
-        return false, 0.0
-    end
-    if known and gz > water_z + 0.5 then
-        return false, 0.0
-    end
-    return true, water_z
-end
+-- Dedicated boat navigation & pier/shore avoidance lives in scripts/lib/fsd_boat.luau.
+V2.boat = require("fsd_boat").init({
+    try_call = try_call,
+    is_finite = is_finite,
+    is_missing = function(name: string): boolean return missing[name] == true end,
+    get_water_buf = function() return (state :: any).water_buf end,
+})
+V2.water_at = V2.boat.water_at
+V2.open_water = V2.boat.open_water
+V2.water_near = V2.boat.water_near
 
-V2.open_water = function(x: number, y: number, fallback_z: number): (boolean, number)
-    local ok0, wz = V2.water_at(x, y, fallback_z)
-    if not ok0 then
-        return false, 0.0
-    end
-    local off = V2.WATER_OPEN_OFFSET
-    if not V2.water_at(x + off, y, fallback_z)
-        or not V2.water_at(x - off, y, fallback_z)
-        or not V2.water_at(x, y + off, fallback_z)
-        or not V2.water_at(x, y - off, fallback_z)
-    then
-        return false, 0.0
-    end
-    return true, wz
-end
-
-V2.water_near = function(x: number, y: number, fallback_z: number): (boolean, number, number, number)
-    if missing["WATER::GET_WATER_HEIGHT_NO_WAVES"] then
-        return false, x, y, fallback_z
-    end
-    local ok0, z0 = V2.open_water(x, y, fallback_z)
-    if ok0 then
-        return true, x, y, z0
-    end
-    local step = (math.pi * 2.0) / V2.WATER_DIRS
-    for _, radius in ipairs(V2.WATER_RADII) do
-        for i = 0, V2.WATER_DIRS - 1 do
-            local ang = i * step
-            local cx = x + radius * math.cos(ang)
-            local cy = y + radius * math.sin(ang)
-            local ok_c, cz = V2.open_water(cx, cy, fallback_z)
-            if ok_c then
-                return true, cx, cy, cz
-            end
-        end
-    end
-    return false, x, y, fallback_z
-end
+-- Dedicated helicopter landing & plane smooth climb live in scripts/lib/fsd_air.luau.
+V2.air = require("fsd_air").init({
+    try_call = try_call,
+    is_finite = is_finite,
+    height_agl = V2.height_agl,
+    probe_ground_z = V2.probe_ground_z,
+    water_at = V2.water_at,
+    get_now_ms = function() return now_ms end,
+    ZERO_HANDLE = ZERO_HANDLE,
+})
 
 V2.stuck_reset = function(x: number, y: number, hdg_rad: number, began: boolean?)
     local sw = (state :: any).stuck
@@ -2362,6 +2323,8 @@ local function reset_ap_state()
     st.air_landing = false
     st.air_land_started_ms = 0.0
     st.boat_find_water = false
+    if V2.boat ~= nil then V2.boat.reset() end
+    if V2.air ~= nil then V2.air.reset(nil) end
     st.prev_road_cap = -1.0
     st.ease_drop_until_ms = 0.0
     st.stuck.known = false
@@ -2425,107 +2388,21 @@ local function give_drive_task(me: string, veh: string, dest_x: number, dest_y: 
     apply_driver_stats(me, mode)
 
     if state.kind == 3 then
-        try_call("VEHICLE::SET_VEHICLE_ENGINE_ON", "h,b,b,b->", veh, true, true, false)
-        local ok_bm = try_call(
-            "TASK::_TASK_VEHICLE_SAIL_TO_COORD",
-            "h,h,v3,f32,i32->",
-            me,
-            veh,
-            dest_x,
-            dest_y,
-            dest_z,
-            pace,
-            15
-        )
+        local ok_bm = V2.boat.issue_sail(me, veh, dest_x, dest_y, dest_z, pace, dest_src)
         ap_using_gps = ok_bm
-        vise.log(string.format(
-            "fsd: boat_sail -> (%.1f, %.1f, %.1f) src=%s pace=%.1f sig=h,h,v3,f32,i32 flags=15 ok=%s",
-            dest_x,
-            dest_y,
-            dest_z,
-            dest_src or "reissue",
-            pace,
-            tostring(ok_bm)
-        ))
         return ok_bm
     end
 
     if state.kind == 4 then
-        try_call("VEHICLE::SET_VEHICLE_ENGINE_ON", "h,b,b,b->", veh, true, true, false)
         local halt = clamp(tonumber(cfg.heli_alt) or V2.HELI_CRUISE_ALT, 30.0, 350.0)
-        local ok_hm = try_call(
-            "TASK::TASK_HELI_MISSION",
-            "h,h,h,h,v3,i32,f32,f32,f32,i32,f32,i32,v3,v3->",
-            me,
-            veh,
-            ZERO_HANDLE,
-            ZERO_HANDLE,
-            dest_x,
-            dest_y,
-            dest_z + halt,
-            V2.MISSION_GOTO,
-            pace,
-            20.0,
-            -1.0,
-            math.floor(halt),
-            halt,
-            0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0
-        )
+        local ok_hm = V2.air.issue_heli_cruise(me, veh, dest_x, dest_y, dest_z, pace, halt, dest_src)
         ap_using_gps = ok_hm
-        vise.log(string.format(
-            "fsd: heli_mission -> (%.1f, %.1f, %.1f) src=%s pace=%.1f alt=+%.0fm ok=%s",
-            dest_x,
-            dest_y,
-            dest_z + halt,
-            dest_src or "reissue",
-            pace,
-            halt,
-            tostring(ok_hm)
-        ))
         return ok_hm
     end
 
     if state.kind == 5 then
-        try_call("VEHICLE::SET_VEHICLE_ENGINE_ON", "h,b,b,b->", veh, true, true, false)
-        local ok_pm = try_call(
-            "TASK::TASK_PLANE_MISSION",
-            "h,h,h,h,v3,i32,f32,f32,f32,i32,v3,v3->",
-            me,
-            veh,
-            ZERO_HANDLE,
-            ZERO_HANDLE,
-            dest_x,
-            dest_y,
-            dest_z + V2.PLANE_CRUISE_ALT,
-            V2.MISSION_GOTO,
-            pace,
-            50.0,
-            -1.0,
-            300,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0
-        )
+        local ok_pm = V2.air.issue_plane_cruise(me, veh, dest_x, dest_y, dest_z, pace, V2.PLANE_CRUISE_ALT, dest_src)
         ap_using_gps = ok_pm
-        vise.log(string.format(
-            "fsd: plane_mission -> (%.1f, %.1f, %.1f) src=%s pace=%.1f alt=+%.0fm ok=%s",
-            dest_x,
-            dest_y,
-            dest_z + V2.PLANE_CRUISE_ALT,
-            dest_src or "reissue",
-            pace,
-            V2.PLANE_CRUISE_ALT,
-            tostring(ok_pm)
-        ))
         return ok_pm
     end
 
@@ -3332,67 +3209,55 @@ local function drive(dt: number)
                             end
                         end
 
-                        -- Boats: stop smoothly on arrival (no car parking mission=5).
-                        if state.kind == 3 and left <= AP_BOAT_ARRIVE_DIST then
+                        -- Boat two-phase cruise/dock controller (delegated to scripts/lib/fsd_boat.luau).
+                        local boat_dock_done = false
+                        if state.kind == 3 and left > AP_BOAT_ARRIVE_DIST then
+                            local bdx = ap_dest_x or ap_wp_x
+                            local bdy = ap_dest_y or ap_wp_y
+                            local bdz = ap_dest_z or ap_wp_z
+                            boat_dock_done = V2.boat.avoid_tick(me, veh, px, py, pz, bdx, bdy, bdz, ap_live_pace(veh, ap_speed_mode), spd, left, now_ms) == true
+                        end
+
+                        -- Boats: stop smoothly on arrival (or stopped gently within 45 m after docking handoff).
+                        if state.kind == 3 and (left <= AP_BOAT_ARRIVE_DIST or boat_dock_done) then
                             stop_corner_push(me, veh, nil)
                             stop_overtake(me, veh, nil)
                             ap_parking = true
                             ap_park_started_at = now_ms
                             try_call("TASK::CLEAR_PED_TASKS", "h,b->", me, true)
-                            vise.log(string.format("fsd: Autodrive: boat stopping (%.0f m)", left))
-                        -- Helicopters: descend cleanly via MISSION_GOTO (4) to ~40 m AGL, then hand controls back.
-                        -- (MISSION_LAND = 20 loops at 16-24 m AGL on both open ground and helipads in 1.0.2.1.)
+                            vise.log(string.format("fsd: Autodrive: boat stopping (%.0f m%s)", left, if boat_dock_done then " dock_done" else ""))
+                        -- Helicopters: smooth deceleration approach (60..220 m), then real landing (mode 19, flag 8224).
+                        -- Water destinations & steep slopes hover-handoff cleanly at ~15-18 m AGL.
+                        elseif state.kind == 4 and left > V2.HELI_ARRIVE_DIST then
+                            local hx = ap_dest_x or ap_wp_x
+                            local hy = ap_dest_y or ap_wp_y
+                            local hz = ap_dest_z or ap_wp_z
+                            local halt = clamp(tonumber(cfg.heli_alt) or V2.HELI_CRUISE_ALT, 30.0, 350.0)
+                            V2.air.heli_tick(me, veh, px, py, pz, hx, hy, hz, ap_live_pace(veh, ap_speed_mode), halt, left, now_ms)
                         elseif state.kind == 4 and left <= V2.HELI_ARRIVE_DIST then
                             local lx = ap_dest_x or ap_wp_x
                             local ly = ap_dest_y or ap_wp_y
                             local lz = ap_dest_z or ap_wp_z
-                            local ok_cp, cpx, cpy, cpz = try_call("ENTITY::GET_ENTITY_COORDS", "h,b->v3", veh, true)
-                            local cur_agl = if ok_cp and is_finite(cpz) then V2.height_agl(veh, cpz, cpx, cpy) else 50.0
-                            if cur_agl <= 40.0 then
+                            local ok_ld, lphase = V2.air.start_heli_land(me, veh, lx, ly, lz, now_ms)
+                            if ok_ld then
+                                ap_parking = true
+                                st_any.air_landing = true
+                                st_any.air_land_started_ms = now_ms
+                                local msg_es = if lphase == "water_hover" then "Agua detectada — bajando a ~15 m" elseif lphase == "search100" then "Obstáculos — buscando zona despejada (300 m)" else "Aterrizando en el destino"
+                                local msg_en = if lphase == "water_hover" then "Water detected — descending to ~15 m" elseif lphase == "search100" then "Obstacles — searching clear spot (300 m)" else "Landing at destination"
+                                notify(if cfg.language == "es" then msg_es else msg_en, 2400)
+                            else
                                 reset_ap_state()
                                 try_call("TASK::CLEAR_PED_TASKS", "h,b->", me, true)
                                 next_mode = 0
                                 say = if cfg.language == "es" then "En destino — aterriza tú" else "At destination — land manually"
-                                vise.log(string.format("fsd: Autodrive: heli arrived hover handoff (dist=%.0fm agl=%.1fm)", left, cur_agl))
-                            else
-                                ap_parking = true
-                                st_any.air_landing = true
-                                st_any.air_land_started_ms = now_ms
-                                local ok_ld = try_call(
-                                    "TASK::TASK_HELI_MISSION",
-                                    "h,h,h,h,v3,i32,f32,f32,f32,i32,f32,i32,v3,v3->",
-                                    me,
-                                    veh,
-                                    ZERO_HANDLE,
-                                    ZERO_HANDLE,
-                                    lx,
-                                    ly,
-                                    lz + 35.0,
-                                    V2.MISSION_GOTO,
-                                    12.0,
-                                    20.0,
-                                    -1.0,
-                                    0,
-                                    0.0,
-                                    0,
-                                    0.0,
-                                    0.0,
-                                    0.0,
-                                    0.0,
-                                    0.0,
-                                    0.0
-                                )
-                                if ok_ld then
-                                    vise.log(string.format("fsd: Autodrive: heli descend (dist=%.0fm agl=%.1fm)", left, cur_agl))
-                                    notify(if cfg.language == "es" then "Descendiendo al destino" else "Descending to destination", 2200)
-                                else
-                                    reset_ap_state()
-                                    try_call("TASK::CLEAR_PED_TASKS", "h,b->", me, true)
-                                    next_mode = 0
-                                    say = if cfg.language == "es" then "En destino — aterriza tú" else "At destination — land manually"
-                                end
                             end
-                        -- Planes: hand controls back cleanly on arrival (250 m radius).
+                        -- Planes: smooth stepped straight climb (cruise), hand controls back on arrival (250 m radius).
+                        elseif state.kind == 5 and left > V2.PLANE_ARRIVE_DIST then
+                            local plx = ap_dest_x or ap_wp_x
+                            local ply = ap_dest_y or ap_wp_y
+                            local plz = ap_dest_z or ap_wp_z
+                            V2.air.plane_tick(me, veh, px, py, pz, plx, ply, plz, ap_live_pace(veh, ap_speed_mode), V2.PLANE_CRUISE_ALT, left, now_ms)
                         elseif state.kind == 5 and left <= V2.PLANE_ARRIVE_DIST then
                             reset_ap_state()
                             try_call("TASK::CLEAR_PED_TASKS", "h,b->", me, true)
@@ -3540,16 +3405,21 @@ local function drive(dt: number)
             -- Auto-disable once the vehicle has come to a stop / landed at the destination.
             local elapsed_park = now_ms - (if state.kind == 4 and st_any.air_landing then st_any.air_land_started_ms else ap_park_started_at)
             if state.kind == 4 and st_any.air_landing then
-                local ok_s, spd = try_call("ENTITY::GET_ENTITY_SPEED", "h->f32", veh)
-                local cur_spd = if ok_s and is_finite(spd) then spd else 0.0
-                local ok_pp, ppx, ppy, ppz = try_call("ENTITY::GET_ENTITY_COORDS", "h,b->v3", veh, true)
-                local agl = if ok_pp and is_finite(ppz) then V2.height_agl(veh, ppz, ppx, ppy) else 999.0
-                if agl <= 40.0 or elapsed_park >= V2.HELI_LAND_TIMEOUT_MS then
+                local done_reason = V2.air.heli_land_tick(me, veh, now_ms)
+                if done_reason ~= nil then
                     reset_ap_state()
                     try_call("TASK::CLEAR_PED_TASKS", "h,b->", me, true)
                     next_mode = 0
-                    say = if cfg.language == "es" then "En destino — aterriza tú" else "At destination — land manually"
-                    vise.log(string.format("fsd: Autodrive: heli descend_done agl=%.1fm spd=%.1f %.1fs", agl, cur_spd, elapsed_park / 1000.0))
+                    if done_reason == "landed" then
+                        say = if cfg.language == "es" then "Aterrizaje completado" else "Landed at destination"
+                    elseif done_reason == "handoff_water" then
+                        say = if cfg.language == "es" then "Agua en destino — aterriza tú" else "Water ahead — land manually"
+                    elseif done_reason == "handoff_blocked" then
+                        say = if cfg.language == "es" then "Sin zona despejada en 300 m — aterriza tú" else "No clear spot within 300 m — land manually"
+                    else
+                        say = if cfg.language == "es" then "En destino — aterriza tú" else "At destination — land manually"
+                    end
+                    vise.log(string.format("fsd: Autodrive: heli finish reason=%s %.1fs", done_reason, elapsed_park / 1000.0))
                 end
             elseif state.kind == 3 then
                 local ok_s, spd = try_call("ENTITY::GET_ENTITY_SPEED", "h->f32", veh)
@@ -4800,7 +4670,7 @@ end
 end
 
 -- ---- lifecycle & Coil FSD event-bus bridge ----------------------------------------------------------------
-vise.log("fsd: Coil FSD v2.2.0 loaded (F1 panel | LB+D-Pad L/R or Numpad 1 | W/S or LT/RT to cancel)")
+vise.log("fsd: Coil FSD v2.3.0 loaded (F1 panel | LB+D-Pad L/R or Numpad 1 | W/S or LT/RT to cancel)")
 
 local function cycle_autodrive(dir: number)
     if not cfg.on then
@@ -4810,14 +4680,13 @@ local function cycle_autodrive(dir: number)
         ap_speed_mode = clamp(cfg.default_mode, 1, #AP_MODE_NAMES)
         ask = 2
     elseif state.auto == 2 then
-        if state.kind == 3 then
-            return
-        end
-        local nxt = ap_speed_mode + dir
-        if nxt > #AP_MODE_NAMES then
+        local max_m = if state.kind == 3 or state.kind == 5 then 3 else #AP_MODE_NAMES
+        local cur_m = if state.kind == 3 or state.kind == 5 then math.min(ap_speed_mode, 3) else ap_speed_mode
+        local nxt = cur_m + dir
+        if nxt > max_m then
             nxt = 1
         elseif nxt < 1 then
-            nxt = #AP_MODE_NAMES
+            nxt = max_m
         end
         ap_speed_mode = nxt
         cfg.default_mode = nxt
@@ -4911,10 +4780,11 @@ if vise.events ~= nil and type(vise.events.on) == "function" then
         elseif cmd == "set_mode" then
             local m = tonumber(p.mode)
             if m ~= nil then
-                local nm = clamp(math.floor(m), 1, #AP_MODE_NAMES)
+                local max_m = if state.kind == 3 or state.kind == 5 then 3 else #AP_MODE_NAMES
+                local nm = clamp(math.floor(m), 1, max_m)
                 cfg.default_mode = nm
                 ap_speed_mode = nm
-                if state.auto == 2 and state.kind ~= 3 then
+                if state.auto == 2 then
                     ap_pace_changed = true
                 end
                 save_cfg()

@@ -34,6 +34,8 @@ jobs:
             -o dist/plugins/fsd-radar.asi
           cp scripts/fsd.luau dist/scripts/fsd.luau
           cp scripts/lib/fsd_ui.luau dist/scripts/lib/fsd_ui.luau
+          cp scripts/lib/fsd_boat.luau dist/scripts/lib/fsd_boat.luau
+          cp scripts/lib/fsd_air.luau dist/scripts/lib/fsd_air.luau
           cp README.md dist/README.md
           cp LICENSE dist/LICENSE
           cp CREDITS.md dist/CREDITS.md
@@ -71,27 +73,24 @@ jobs:
               "dist/plugins/fsd-radar.asi" \
               "dist/scripts/fsd.luau" \
               "dist/scripts/lib/fsd_ui.luau" \
+              "dist/scripts/lib/fsd_boat.luau" \
+              "dist/scripts/lib/fsd_air.luau" \
               --clobber
           else
             printf '%s\n' \
               "### Install" \
               "1. Download **\`CoilFSD-${TAG}.zip\`** below." \
-              "2. Extract it directly into your VISE **\`bin\`** folder (\`plugins/fsd-radar.asi\`, \`scripts/fsd.luau\`, \`scripts/lib/fsd_ui.luau\`)." \
+              "2. Extract it directly into your VISE **\`bin\`** folder (\`plugins/fsd-radar.asi\`, \`scripts/fsd.luau\`, \`scripts/lib/fsd_ui.luau\`, \`scripts/lib/fsd_boat.luau\`, \`scripts/lib/fsd_air.luau\`)." \
               "" \
               "### Optional: Glass Car Screen Dashboard App" \
               "If you use **[Glass Car Screen](https://github.com/VantageXV/glass-car-screen)**, the optional \`coil-fsd\` folder is already included inside \`CoilFSD-${TAG}.zip\` (under \`Optional - Glass Car Screen/\`) and also available standalone as **\`CoilFSD-GlassCarScreen-${TAG}.zip\`**. Copy \`coil-fsd\` into \`car-screen/apps/\`. If you don't use Glass Car Screen, skip it — everything works identically without it." \
               "" \
               "### What's New in ${TAG}" \
-              "- **Per-vehicle learning:** Learns and remembers each vehicle model's real braking power, cornering grip, and acceleration as you drive (up to 48 saved models). Heavy SUVs/trucks and fast sports cars automatically get tailored safety margins instead of relying only on vehicle size." \
-              "- **Smart escape around stopped/parked cars:** When stuck behind a stopped vehicle on a multi-lane road, checks adjacent lanes (including flat painted medians when oncoming traffic is clear in Fast/Race), reverses if needed while checking behind for cars and walls, steers cleanly past the obstacle, and merges back before resuming. Street and Cruise still wait patiently at red lights; Fast and Race react quickly even at red lights." \
-              "- **Full \`F1\` menu input lock:** Opening the \`F1\` settings menu locks both controller and keyboard gameplay inputs at the player level so stray presses never leak into the game (auto-releases on close, pause, or script reload)." \
+              "- **Boats (out of beta):** Smooth GPS navigation without getting stuck in marinas, gentle automatic docking near your destination, and 3 speed modes (**Cruise**, **Hurry**, **Race**)." \
+              "- **Extended boat radar:** Sees boats and jet skis up to 220 m ahead and hides cars on the shoreline." \
+              "- **Helicopter landing & obstacle avoidance:** Smooth approach without circling, finds a clear flat spot up to 300 m away (avoiding water, streets, traffic, buildings, and trees), lowers landing gear automatically, and hands control back safely if there's nowhere to land." \
+              "- **Planes:** Fixed take-off spirals, added a smooth climb, level cruise, and gentle descent to 100 m before reaching your destination, with 3 simple speed modes (**Low**, **Mid**, **High**) and natural wind feel." \
               "" \
-              "### Driving & Safety Improvements" \
-              "- **Smoother, earlier curve braking:** Improved curve detection along the GPS route (inside/outside lane adjustment and backward-propagated braking), removed the high-speed dead zone that cut braking in tight urban corners, cut throttle properly while braking into turns, and stopped sudden speed-limit drops from capping emergency or curve braking." \
-              "- **Better obstacle & cross-traffic braking:** Fixed gaps where slow/stopped crossing or oncoming vehicles (including dead-center crossing cars) did not trigger emergency braking." \
-              "- **Cleaner autopilot transitions:** Fixed false stuck triggers during normal launches, kept dynamic curve aggressiveness in sync across mode switches, prevented false overtake blinkers during real GPS turns, fixed steering-bias leaks when canceling a maneuver manually, and resolved a fallback GPS route issue." \
-              "" \
-              "- Inspired by improvements in **AutoDriveUnlocked v2.0.0** and **VISE**." \
               "- For **GTA VI \`1.0.2.1\` (VISE)**." \
               > release_notes.md
             gh release create "$TAG" \
@@ -100,6 +99,8 @@ jobs:
               "dist/plugins/fsd-radar.asi" \
               "dist/scripts/fsd.luau" \
               "dist/scripts/lib/fsd_ui.luau" \
+              "dist/scripts/lib/fsd_boat.luau" \
+              "dist/scripts/lib/fsd_air.luau" \
               --title "Coil FSD $TAG" \
               --notes-file release_notes.md
           fi
