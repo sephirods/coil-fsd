@@ -25,7 +25,7 @@ jobs:
 
       - name: Build fsd-radar.asi (hook-free)
         run: |
-          mkdir -p dist/plugins dist/scripts/lib
+          mkdir -p dist/plugins dist/scripts/lib dist/docs/coil-fsd
           x86_64-w64-mingw32-g++ -std=c++20 -O2 -Wall -Wextra -shared \
             -static -static-libgcc -static-libstdc++ \
             -Iplugins \
@@ -36,27 +36,16 @@ jobs:
           cp scripts/lib/fsd_ui.luau dist/scripts/lib/fsd_ui.luau
           cp scripts/lib/fsd_boat.luau dist/scripts/lib/fsd_boat.luau
           cp scripts/lib/fsd_air.luau dist/scripts/lib/fsd_air.luau
-          cp README.md dist/README.md
-          cp LICENSE dist/LICENSE
-          cp CREDITS.md dist/CREDITS.md
+          cp README.md dist/docs/coil-fsd/README.md
+          cp LICENSE dist/docs/coil-fsd/LICENSE
+          cp CREDITS.md dist/docs/coil-fsd/CREDITS.md
 
       - name: Package release archive
         run: |
           TAG="${{ github.event.inputs.tag || github.ref_name }}"
           echo "TAG=$TAG" >> "$GITHUB_ENV"
-          mkdir -p "dist/Optional - Glass Car Screen/coil-fsd"
-          cp -r integrations/glass-car-screen/coil-fsd/* "dist/Optional - Glass Car Screen/coil-fsd/"
-          printf '%s\n' \
-            "Optional Glass Car Screen Dashboard App for Coil FSD" \
-            "" \
-            "If you use Glass Car Screen (https://github.com/VantageXV/glass-car-screen)," \
-            "copy the 'coil-fsd' folder into your 'car-screen/apps/' folder." \
-            "" \
-            "Supported vehicles (engine running): Benefactor Dubsta, Obey Animus," \
-            "Benefactor Schafter S, and Enus Paragon." \
-            "" \
-            "If you do NOT use Glass Car Screen, simply ignore/delete this folder." \
-            > "dist/Optional - Glass Car Screen/README.txt"
+          mkdir -p dist/car-screen/apps/coil-fsd
+          cp -r integrations/glass-car-screen/coil-fsd/* dist/car-screen/apps/coil-fsd/
           (cd dist && zip -r "../CoilFSD-${TAG}.zip" .)
           mkdir -p gcs_dist/coil-fsd
           cp -r integrations/glass-car-screen/coil-fsd/* gcs_dist/coil-fsd/
@@ -83,7 +72,7 @@ jobs:
               "2. Extract it directly into your VISE **\`bin\`** folder (\`plugins/fsd-radar.asi\`, \`scripts/fsd.luau\`, \`scripts/lib/fsd_ui.luau\`, \`scripts/lib/fsd_boat.luau\`, \`scripts/lib/fsd_air.luau\`)." \
               "" \
               "### Optional: Glass Car Screen Dashboard App" \
-              "If you use **[Glass Car Screen](https://github.com/VantageXV/glass-car-screen)**, the optional \`coil-fsd\` folder is already included inside \`CoilFSD-${TAG}.zip\` (under \`Optional - Glass Car Screen/\`) and also available standalone as **\`CoilFSD-GlassCarScreen-${TAG}.zip\`**. Copy \`coil-fsd\` into \`car-screen/apps/\`. If you don't use Glass Car Screen, skip it — everything works identically without it." \
+              "If you use **[Glass Car Screen](https://github.com/VantageXV/glass-car-screen)**, the optional \`coil-fsd\` folder is already included inside \`CoilFSD-${TAG}.zip\` (at \`car-screen/apps/coil-fsd/\`) and also available standalone as **\`CoilFSD-GlassCarScreen-${TAG}.zip\`**. If you don't use Glass Car Screen, skip it — everything works identically without it." \
               "" \
               "### What's New in ${TAG}" \
               "- **Boats (out of beta):** Smooth GPS navigation without getting stuck in marinas, gentle automatic docking near your destination, and 3 speed modes (**Cruise**, **Hurry**, **Race**)." \
