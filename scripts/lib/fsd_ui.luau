@@ -1,4 +1,4 @@
--- Coil FSD UI module (scripts/lib/fsd_ui.luau) — v2.1.0
+-- Coil FSD UI module (scripts/lib/fsd_ui.luau) — v2.2.0
 -- Split out from scripts/fsd.luau to stay well under VISE's 256 KB watcher limit
 -- and Luau's 200-local register limit. Zero D3D12/DXGI hooks — renders via VISE's DX12 ImGui HUD.
 -- Credits: Coil FSD (sephirods, MIT); v2.0.0 aircraft UX concepts adapted from
@@ -420,9 +420,21 @@ local UI_BLOCK_ACTIONS: { number } = {
     0x4D8FB4C1, 0xFDA83190,
 }
 local ui_block_until_ms = 0.0
+local ui_player_ctrl_suppressed = false
+
+local function ui_release_game_controls()
+    if not ui_player_ctrl_suppressed then return end
+    if vise.native.available() then
+        B.try_call("PLAYER::SET_PLAYER_CONTROL", "i32,b,i32->", 0, true, 0)
+    end
+    ui_player_ctrl_suppressed = false
+end
 
 local function ui_block_game_controls()
     if not vise.native.available() then return end
+    if B.try_call("PLAYER::SET_PLAYER_CONTROL", "i32,b,i32->", 0, false, 0) then
+        ui_player_ctrl_suppressed = true
+    end
     for _, h in ipairs(UI_BLOCK_ACTIONS) do
         B.try_call("PAD::DISABLE_CONTROL_ACTION", "i32,u32,b->", 0, h, false)
     end
@@ -564,8 +576,11 @@ local ui_poll_panel_keys = function()
     if not B.get_ui_panel_open() then
         if B.get_game_paused() then
             ui_block_until_ms = 0.0
+            ui_release_game_controls()
         elseif B.get_now_ms() < ui_block_until_ms then
             ui_block_game_controls()
+        else
+            ui_release_game_controls()
         end
         -- Keep pad edges primed while panel is closed so opening never fires a stale press.
         ui_pad_edge("DPAD_UP"); ui_pad_edge("DPAD_DOWN"); ui_pad_edge("DPAD_LEFT"); ui_pad_edge("DPAD_RIGHT")
@@ -1750,11 +1765,11 @@ vise.ui.on_hud(function()
 
     draw_glass(px, py, pw, ph, 22.0, alpha)
 
-    -- Header: Coil spiral + Coil FSD v2.1.0 + close key chip
+    -- Header: Coil spiral + Coil FSD v2.2.0 + close key chip
     draw_circle_filled(px + 32, py + 30, 17.0, 0.24, 0.42, 0.88, 0.22)
     draw_circle_outline(px + 32, py + 30, 17.0, 0.38, 0.65, 0.98, 0.52, 1.0, 24)
     draw_coil_spiral(px + 32, py + 30, 19.0)
-    vise.ui.draw_text(px + 58, py + 13, "Coil FSD  v2.1.0", 1.0, 1.0, 1.0, 1.0)
+    vise.ui.draw_text(px + 58, py + 13, "Coil FSD  v2.2.0", 1.0, 1.0, 1.0, 1.0)
     vise.ui.draw_text(px + 58, py + 32, "Full Self-Driving · VISE", 0.55, 0.59, 0.65, 1.0)
 
     local close_txt = vk_label(B.cfg.menu_vk)
@@ -2030,6 +2045,7 @@ end)
         poll_panel_keys = ui_poll_panel_keys,
         update_visuals = ui_update_visuals,
         clear_blips = ui_clear_blips,
+        release_controls = ui_release_game_controls,
     }
 end
 
