@@ -154,7 +154,7 @@ Releases are built and packaged automatically by GitHub Actions (`.github/workfl
 Licensed under the [MIT License](LICENSE). Built with gratitude on community research:
 
 - [VantageXV/glass-car-screen](https://github.com/VantageXV/glass-car-screen) (`car_screen.h`, *"Free to use, change and ship"*) — optional dashboard touchscreen bridge & app API (Glass Car Screen itself is GPL-3.0-or-later and not bundled).
-- [EraSoftware/AutoDriveUnlocked](https://github.com/EraSoftware/AutoDriveUnlocked) (Polaris, MIT) — aircraft, boat water-snapping, stuck-watch/curve-lookahead, and chunked radar/velocity-tracking design.
+- [EraSoftware/AutoDriveUnlocked](https://github.com/EraSoftware/AutoDriveUnlocked) (Polaris, MIT) — early aircraft/boat research baselines, stuck-watch, curve-lookahead, and chunked radar/velocity-tracking design.
 - [mirrox1337/better-driving](https://github.com/mirrox1337/better-driving) (MIT) — original base autopilot concept.
 - [letilav0/VISE](https://github.com/letilav0/VISE) (MIT) — script host ABI and DX12 ImGui HUD bridge.
 - [IkBrian/VI-CopBlips](https://github.com/IkBrian/VI-CopBlips) (MIT) — minimap-only person-dot blip research (`0x811F9939`).
