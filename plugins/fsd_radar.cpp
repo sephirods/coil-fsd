@@ -56,6 +56,27 @@
 // Pure, host-independent math/pool/velocity helpers (unit-testable with -DFSD_RADAR_TEST_ONLY).
 namespace radar_math {
 
+inline bool supported_image(const char* build, std::size_t len, std::uint32_t timestamp,
+                            std::uint64_t image_size) noexcept {
+    constexpr std::uint32_t kExpectedCoffTimestamp = 0x6AF783D4u;
+    constexpr std::uint64_t kOriginalSize = 0x0B06D000ull;
+    constexpr std::uint64_t kTequilaNativeSize = 0x0B073000ull;
+    const bool has_build = build != nullptr && len != 0;
+    const bool build_matches = has_build && len == 7 && std::memcmp(build, "1.0.2.1", 7) == 0;
+
+    // Tequila Native appends .pcdata and .pctext without moving the radar RVAs.
+    // Require both identifiers for this layout, even if the host omits one.
+    if (image_size == kTequilaNativeSize) {
+        return build_matches && timestamp == kExpectedCoffTimestamp;
+    }
+
+    // Preserve the original partial-metadata rules for other hosts.
+    return (has_build || timestamp != 0 || image_size != 0) &&
+           (!has_build || build_matches) &&
+           (timestamp == 0 || timestamp == kExpectedCoffTimestamp) &&
+           (image_size == 0 || image_size == kOriginalSize);
+}
+
 constexpr std::uint32_t kVehiclePoolStride = 0x100u;
 constexpr std::uint32_t kVehiclePoolMaxPlaces = 16384u;
 constexpr std::uint32_t kVehiclePoolTakenMask = 0x1FFFFu;
@@ -449,10 +470,6 @@ inline bool is_single_line_json_obj(const std::string& s, std::size_t max_len) n
 #ifndef FSD_RADAR_TEST_ONLY
 
 namespace {
-
-// Verified GTA VI 1.0.2.1 image identity (corroborated by VI-CopBlips/vise_runtime.cpp).
-constexpr std::uint32_t kExpectedCoffTimestamp = 0x6AF783D4u;
-constexpr std::uint64_t kExpectedImageSize = 0x0B06D000ull;
 
 // Verified GTA VI 1.0.2.1 vehicle/entity/ped offsets (corroborated by ViceX, GotTwoApples, FasterMP, VI-CopBlips).
 constexpr std::uint32_t kVehiclePoolRva = 0xABBE8C8u;
@@ -959,20 +976,12 @@ bool resolve_game_image(const vise_host_api_v1* host, std::uintptr_t& out_base) 
     img.size = sizeof(img);
     if (host->target_image(host->ctx, &img) != VISE_OK || img.base_address < 0x10000u) return false;
 
-    const bool has_build = (img.build.data != nullptr && img.build.len > 0u);
-    const bool has_ts = (img.coff_timestamp != 0u);
-    const bool has_sz = (img.image_size != 0u);
-
-    const bool build_ok = !has_build || (img.build.len == 7u && std::memcmp(img.build.data, "1.0.2.1", 7) == 0);
-    const bool ts_ok = !has_ts || img.coff_timestamp == kExpectedCoffTimestamp;
-    const bool sz_ok = !has_sz || img.image_size == kExpectedImageSize;
-
-    if ((!has_build && !has_ts && !has_sz) || !build_ok || !ts_ok || !sz_ok) {
+    if (!radar_math::supported_image(img.build.data, img.build.len, img.coff_timestamp, img.image_size)) {
         if (!g_state.logged_bad_build) {
             g_state.logged_bad_build = true;
             char msg[192] = {};
             std::snprintf(msg, sizeof(msg),
-                          "fsd-radar: unsupported game build (expected 1.0.2.1, ts=0x%08X, sz=0x%llX); idle",
+                          "fsd-radar: unsupported game build (expected 1.0.2.1, received ts=0x%08X, sz=0x%llX); idle",
                           img.coff_timestamp, static_cast<unsigned long long>(img.image_size));
             log_msg(host, VISE_LOG_WARN, msg);
         }
