@@ -15,6 +15,23 @@
 
 namespace {
 
+void test_image_identity() {
+    using radar_math::supported_image;
+    constexpr auto ts = 0x6AF783D4u;
+    constexpr auto native = 0x0B073000ull;
+    assert(supported_image("1.0.2.1", 7, ts, native));
+    assert(!supported_image("1.0.2.2", 7, ts, native));
+    assert(!supported_image("1.0.2.1", 7, ts + 1, native));
+    assert(!supported_image(nullptr, 0, ts, native));
+    assert(!supported_image("1.0.2.1", 7, 0, native));
+    assert(!supported_image("1.0.2.1", 7, ts, native - 0x1000));
+    assert(supported_image("1.0.2.1", 7, ts, 0x0B06D000ull));
+    assert(supported_image(nullptr, 0, 0, 0x0B06D000ull));
+    assert(supported_image("1.0.2.1", 7, 0, 0));
+    assert(!supported_image(nullptr, 0, 0, 0));
+    std::puts("[PASS] image identity");
+}
+
 bool approx(double a, double b, double eps = 1e-3) {
     return std::fabs(a - b) <= eps;
 }
@@ -216,6 +233,7 @@ void test_slot_basis_and_wrong_way_projection() {
 } // namespace
 
 int main() {
+    test_image_identity();
     test_pool_header_validation();
     test_chunked_reads();
     test_sector_position_unpack();
