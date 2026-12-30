@@ -75,10 +75,8 @@ jobs:
               "If you use **[Glass Car Screen](https://github.com/VantageXV/glass-car-screen)**, the optional \`coil-fsd\` folder is already included inside \`CoilFSD-${TAG}.zip\` (at \`car-screen/apps/coil-fsd/\`) and also available standalone as **\`CoilFSD-GlassCarScreen-${TAG}.zip\`**. If you don't use Glass Car Screen, skip it — everything works identically without it." \
               "" \
               "### What's New in ${TAG}" \
-              "- **Boats (out of beta):** Smooth GPS navigation without getting stuck in marinas, gentle automatic docking near your destination, and 3 speed modes (**Cruise**, **Hurry**, **Race**)." \
-              "- **Extended boat radar:** Sees boats and jet skis up to 220 m ahead and hides cars on the shoreline." \
-              "- **Helicopter landing & obstacle avoidance:** Smooth approach without circling, finds a clear flat spot up to 300 m away (avoiding water, streets, traffic, buildings, and trees), lowers landing gear automatically, and hands control back safely if there's nowhere to land." \
-              "- **Planes:** Fixed take-off spirals, added a smooth climb, level cruise, and gentle descent to 100 m before reaching your destination, with 3 simple speed modes (**Low**, **Mid**, **High**) and natural wind feel." \
+              "- **Manual units (\`Auto\` / \`km/h\` / \`mph\`):** Switch between metric and imperial anytime in **\`F1 → Display\`** — updates the HUD, speed limits, distances, altitudes, pop-up alerts, and Glass Car Screen." \
+              "- **Tequila Native support:** Added radar compatibility for the Tequila Native \`1.0.2.1\` build (thanks to \`evandroid\`)." \
               "" \
               "- For **GTA VI \`1.0.2.1\` (VISE)**." \
               > release_notes.md

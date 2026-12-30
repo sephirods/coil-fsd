@@ -1,10 +1,14 @@
 # Credits & Attribution
 
-Coil FSD v2.3.0 is licensed under the [MIT License](LICENSE).
+Coil FSD v2.4.0 is licensed under the [MIT License](LICENSE).
 
 ## Primary Authors
 
 - **Coil FSD** — Copyright (c) 2026 `sephirods` (`Valkans#6561`)
+
+## Contributors
+
+- **`evandroid`** ([PR #4](https://github.com/sephirods/coil-fsd/pull/4)) — Tequila Native `1.0.2.1` image compatibility and unit tests in `plugins/fsd_radar.cpp`.
 
 ## Third-Party Open-Source Credits (MIT)
 

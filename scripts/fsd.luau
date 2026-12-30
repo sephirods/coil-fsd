@@ -1,4 +1,4 @@
--- Coil FSD v2.3.0 — Standalone Full Self-Driving script for GTA VI 1.0.2.1 (VISE Luau)
+-- Coil FSD v2.4.0 — Standalone Full Self-Driving script for GTA VI 1.0.2.1 (VISE Luau)
 -- Pairs with plugins/fsd-radar.asi ("fsd:radar", "fsd:hud", "fsd:toast", "fsd:cmd").
 --
 -- Attribution:
@@ -255,6 +255,7 @@ local cfg = {
     notifications = load_bool("notifications", true), -- ON by default
     debug_log = load_bool("debug_log", false), -- OFF by default
     language = load_str("language", "en"), -- "en" | "es"
+    units = load_str("units", "auto"), -- "auto" | "metric" | "imperial"
     kb_start_vk = load_num("kb_start_vk", 0x61, 1, 255), -- Numpad 1
     kb_cancel_gas_vk = load_num("kb_cancel_gas_vk", 0x57, 1, 255), -- W
     kb_cancel_brake_vk = load_num("kb_cancel_brake_vk", 0x53, 1, 255), -- S
@@ -284,6 +285,7 @@ local function save_cfg()
     vise.storage.set("notifications", cfg.notifications)
     vise.storage.set("debug_log", cfg.debug_log)
     vise.storage.set("language", cfg.language)
+    vise.storage.set("units", cfg.units)
     vise.storage.set("kb_start_vk", cfg.kb_start_vk)
     vise.storage.set("kb_cancel_gas_vk", cfg.kb_cancel_gas_vk)
     vise.storage.set("kb_cancel_brake_vk", cfg.kb_cancel_brake_vk)
@@ -673,11 +675,49 @@ local function ap_live_pace(veh: string?, mode: number): number
 end
 
 -- v2.0.0 helper methods attached to V2 (adapted from Polaris / EraSoftware/AutoDriveUnlocked, MIT).
+V2.use_metric = function(): boolean
+    if cfg.units == "metric" then
+        return true
+    elseif cfg.units == "imperial" then
+        return false
+    end
+    local um_next = tonumber(V2.metric_next_ms) or 0.0
+    if now_ms >= um_next then
+        V2.metric_next_ms = now_ms + 2000.0
+        if vise.native.available() then
+            local ok_m, res_m = pcall(vise.native.call, "MISC::SHOULD_USE_METRIC_MEASUREMENTS", "->b")
+            if ok_m and type(res_m) == "boolean" then
+                V2.metric_cached = res_m
+            end
+        end
+    end
+    if V2.metric_cached ~= nil then
+        return V2.metric_cached == true
+    end
+    return true
+end
+
+V2.fmt_alt = function(alt_m: number): string
+    if V2.use_metric() then
+        return string.format("%d m", alt_m)
+    end
+    return string.format("%.0f ft", alt_m * 3.28084)
+end
+
 V2.mode_label = function(kind: number, mode: number): string
+    local m = V2.use_metric()
     if kind == 3 then
-        return V2.MODE_NAMES_BOAT[mode] or "Boat mode"
+        if mode == 1 then return if m then "Boat Cruise (54 km/h)" else "Boat Cruise (34 mph)"
+        elseif mode == 2 then return if m then "Boat Hurry (80 km/h)" else "Boat Hurry (50 mph)"
+        elseif mode == 3 or mode == 4 then return "Boat Race (max)"
+        end
+        return "Boat mode"
     elseif kind == 4 then
-        return V2.MODE_NAMES_HELI[mode] or "Heli mode"
+        local kmh = ({ 110, 160, 210, 240 })[mode]
+        if kmh ~= nil then
+            return if m then string.format("Heli %d km/h", kmh) else string.format("Heli %.0f mph", kmh * 0.621371)
+        end
+        return "Heli mode"
     elseif kind == 5 then
         return V2.MODE_NAMES_PLANE[mode] or "Plane mode"
     end
@@ -4670,7 +4710,7 @@ end
 end
 
 -- ---- lifecycle & Coil FSD event-bus bridge ----------------------------------------------------------------
-vise.log("fsd: Coil FSD v2.3.0 loaded (F1 panel | LB+D-Pad L/R or Numpad 1 | W/S or LT/RT to cancel)")
+vise.log("fsd: Coil FSD v2.4.0 loaded (F1 panel | LB+D-Pad L/R or Numpad 1 | W/S or LT/RT to cancel)")
 
 local function cycle_autodrive(dir: number)
     if not cfg.on then
@@ -4710,6 +4750,7 @@ local function emit_hud_state(force: boolean?)
         return
     end
     ui_hud_emit_at_ms = now_ms + 66.0 -- ~15 Hz
+    local is_metric = V2.use_metric()
     local st_h: any = state
     emit_event("fsd:hud", {
         in_veh = state.car ~= nil,
@@ -4727,6 +4768,8 @@ local function emit_hud_state(force: boolean?)
         alt_m = st_h.alt_m,
         hdg_deg = st_h.hdg_deg,
         wp_active = st_h.wp_active,
+        imperial = not is_metric,
+        cfg_units = cfg.units,
         cfg_heli_alt = cfg.heli_alt,
         cfg_on = cfg.on,
         cfg_default_mode = cfg.default_mode,
@@ -4775,7 +4818,7 @@ if vise.events ~= nil and type(vise.events.on) == "function" then
                 if state.auto == 2 and state.kind == 4 and not (state :: any).air_landing then
                     ap_pace_changed = true
                 end
-                emit_toast(string.format("%d m", cfg.heli_alt), if cfg.language == "es" then "Altura de crucero" else "Heli cruise altitude", "blue", 1500.0, false)
+                emit_toast(V2.fmt_alt(cfg.heli_alt), if cfg.language == "es" then "Altura de crucero" else "Heli cruise altitude", "blue", 1500.0, false)
             end
         elseif cmd == "set_mode" then
             local m = tonumber(p.mode)
@@ -4925,7 +4968,7 @@ vise.on_tick(function(dt: number)
                     if state.auto == 2 and not (state :: any).air_landing then
                         ap_pace_changed = true
                     end
-                    emit_toast(string.format("%d m", cfg.heli_alt), if cfg.language == "es" then "Altura de crucero" else "Heli cruise altitude", "blue", 1500.0, false)
+                    emit_toast(V2.fmt_alt(cfg.heli_alt), if cfg.language == "es" then "Altura de crucero" else "Heli cruise altitude", "blue", 1500.0, false)
                 end
             end
         end

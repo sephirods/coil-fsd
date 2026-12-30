@@ -1,4 +1,4 @@
--- Coil FSD UI module (scripts/lib/fsd_ui.luau) — v2.2.0
+-- Coil FSD UI module (scripts/lib/fsd_ui.luau) — v2.4.0
 -- Split out from scripts/fsd.luau to stay well under VISE's 256 KB watcher limit
 -- and Luau's 200-local register limit. Zero D3D12/DXGI hooks — renders via VISE's DX12 ImGui HUD.
 -- Credits: Coil FSD (sephirods, MIT); v2.0.0 aircraft UX concepts adapted from
@@ -452,7 +452,7 @@ local function ui_tab_row_count(tab: number): number
     if tab == 1 then return 7
     elseif tab == 2 then return 9
     end
-    return 11
+    return 12
 end
 
 local function ui_cycle_str_dir(cur: string, list: { string }, dir: number): string
@@ -520,30 +520,35 @@ local function ui_activate_row(tab: number, row: number, dir: number)
             B.cfg.language = if B.cfg.language == "en" then "es" else "en"
             B.save_cfg()
         elseif row == 2 then
-            B.cfg.widget_enabled = not B.cfg.widget_enabled; B.save_cfg()
+            local units_list = { "auto", "metric", "imperial" }
+            local step = if dir == 0 then 1 else dir
+            B.cfg.units = ui_cycle_str_dir(B.cfg.units or "auto", units_list, step)
+            B.save_cfg()
         elseif row == 3 then
-            B.cfg.widget_always = not B.cfg.widget_always; B.save_cfg()
+            B.cfg.widget_enabled = not B.cfg.widget_enabled; B.save_cfg()
         elseif row == 4 then
-            B.cfg.gps_curves = not B.cfg.gps_curves; B.save_cfg()
+            B.cfg.widget_always = not B.cfg.widget_always; B.save_cfg()
         elseif row == 5 then
+            B.cfg.gps_curves = not B.cfg.gps_curves; B.save_cfg()
+        elseif row == 6 then
             B.cfg.minimap_dots = not B.cfg.minimap_dots
             if not B.cfg.minimap_dots then ui_clear_blips() end
             B.save_cfg()
-        elseif row == 6 then
-            local step = if dir == 0 then 0.05 else (dir * 0.05)
-            B.cfg.widget_scale = B.clamp(B.cfg.widget_scale + step, 0.75, 1.25); B.save_cfg()
         elseif row == 7 then
             local step = if dir == 0 then 0.05 else (dir * 0.05)
-            B.cfg.glass_alpha = B.clamp(B.cfg.glass_alpha + step, 0.55, 0.98); B.save_cfg()
+            B.cfg.widget_scale = B.clamp(B.cfg.widget_scale + step, 0.75, 1.25); B.save_cfg()
         elseif row == 8 then
+            local step = if dir == 0 then 0.05 else (dir * 0.05)
+            B.cfg.glass_alpha = B.clamp(B.cfg.glass_alpha + step, 0.55, 0.98); B.save_cfg()
+        elseif row == 9 then
             if dir == 0 then B.cfg.widget_x = -1.0 else B.cfg.widget_x = B.clamp((if B.cfg.widget_x < 0 then 1636.0 else B.cfg.widget_x) + dir * 24.0, 8.0, 1800.0) end
             B.save_cfg()
-        elseif row == 9 then
+        elseif row == 10 then
             if dir == 0 then B.cfg.widget_y = -1.0 else B.cfg.widget_y = B.clamp((if B.cfg.widget_y < 0 then 700.0 else B.cfg.widget_y) + dir * 24.0, 8.0, 1000.0) end
             B.save_cfg()
-        elseif row == 10 and dir == 0 then
+        elseif row == 11 and dir == 0 then
             B.emit_toast(if es then "FSD activo" else "FSD engaged", if es then "Vista previa Coil FSD" else "Coil FSD alert preview", "blue", 2600.0, true)
-        elseif row == 11 then
+        elseif row == 12 then
             B.cfg.debug_log = not B.cfg.debug_log; B.save_cfg()
         end
     end
@@ -727,6 +732,10 @@ end
 local ui_metric_cached = true
 local ui_metric_next_ms = 0.0
 local function ui_use_metric(): boolean
+    local u = B.cfg.units
+    if u == "metric" then return true
+    elseif u == "imperial" then return false
+    end
     local now = B.get_now_ms()
     if now >= ui_metric_next_ms then
         ui_metric_next_ms = now + 2000.0
@@ -1751,7 +1760,7 @@ vise.ui.on_hud(function()
 
     -- 3. Standalone Coil FSD Settings Panel (F1)
     if not B.get_ui_panel_open() then return end
-    local pw, ph = 384.0, 666.0
+    local pw, ph = 384.0, 674.0
     if ui_panel_x < 0 then
         ui_panel_x = math.max(20.0, vw - pw - 28.0)
     end
@@ -1775,11 +1784,11 @@ vise.ui.on_hud(function()
 
     draw_glass(px, py, pw, ph, 22.0, alpha)
 
-    -- Header: Coil spiral + Coil FSD v2.2.0 + close key chip
+    -- Header: Coil spiral + Coil FSD v2.4.0 + close key chip
     draw_circle_filled(px + 32, py + 30, 17.0, 0.24, 0.42, 0.88, 0.22)
     draw_circle_outline(px + 32, py + 30, 17.0, 0.38, 0.65, 0.98, 0.52, 1.0, 24)
     draw_coil_spiral(px + 32, py + 30, 19.0)
-    vise.ui.draw_text(px + 58, py + 13, "Coil FSD  v2.2.0", 1.0, 1.0, 1.0, 1.0)
+    vise.ui.draw_text(px + 58, py + 13, "Coil FSD  v2.4.0", 1.0, 1.0, 1.0, 1.0)
     vise.ui.draw_text(px + 58, py + 32, "Full Self-Driving · VISE", 0.55, 0.59, 0.65, 1.0)
 
     local close_txt = vk_label(B.cfg.menu_vk)
@@ -1924,13 +1933,13 @@ vise.ui.on_hud(function()
             end
             ry += 35
             local pdescs = if es then {
-                "Low: vuelo tranquilo · descenso suave a 100 m",
-                "Mid: crucero equilibrado · descenso suave a 100 m",
-                "High: velocidad máxima · descenso suave a 100 m",
+                if ui_use_metric() then "Low: vuelo tranquilo · descenso suave a 100 m" else "Low: vuelo tranquilo · descenso suave a 330 ft",
+                if ui_use_metric() then "Mid: crucero equilibrado · descenso suave a 100 m" else "Mid: crucero equilibrado · descenso suave a 330 ft",
+                if ui_use_metric() then "High: velocidad máxima · descenso suave a 100 m" else "High: velocidad máxima · descenso suave a 330 ft",
             } else {
-                "Low: relaxed cruise · smooth descent to 100 m",
-                "Mid: balanced cruise · smooth descent to 100 m",
-                "High: top speed · smooth descent to 100 m",
+                if ui_use_metric() then "Low: relaxed cruise · smooth descent to 100 m" else "Low: relaxed cruise · smooth descent to 330 ft",
+                if ui_use_metric() then "Mid: balanced cruise · smooth descent to 100 m" else "Mid: balanced cruise · smooth descent to 330 ft",
+                if ui_use_metric() then "High: top speed · smooth descent to 100 m" else "High: top speed · smooth descent to 330 ft",
             }
             vise.ui.draw_text(px + 20, ry, pdescs[pmode], 0.56, 0.62, 0.72, 1.0)
             ry += 20
@@ -2024,17 +2033,27 @@ vise.ui.on_hud(function()
         if btn(px + pw - 182, ry + 5, 76, 26, "English", not es) then ui_sel = 1; B.cfg.language = "en"; B.save_cfg() end
         if btn(px + pw - 100, ry + 5, 76, 26, "Español", es) then ui_sel = 1; B.cfg.language = "es"; B.save_cfg() end
         ry += 41
-        if toggle_row(2, if es then "Mini-widget en vivo" else "Live mini-widget", if es then "Radar mientras conduce FSD" else "Show radar while FSD drives", B.cfg.widget_enabled) then
-            ui_sel = 2; ui_activate_row(3, 2, 0)
-        end
-        if toggle_row(3, if es then "Mostrar siempre" else "Always show widget", if es then "Ver aunque FSD esté apagado" else "Visible even with no mode active", B.cfg.widget_always) then
+        -- Row 2: Units (Auto / km/h / mph)
+        local cur_u = B.cfg.units or "auto"
+        local h2 = ui_hit(mx, my, px + 16, ry, pw - 32, 36)
+        vise.ui.draw_rect(px + 16, ry, pw - 32, 36, 1.0, 1.0, 1.0, if ui_sel == 2 then 0.09 elseif h2 then 0.08 else 0.04, 10.0)
+        focus_ring(px + 16, ry, pw - 32, 36, 10.0, ui_sel == 2)
+        vise.ui.draw_text(px + 28, ry + 10, if es then "Unidades" else "Units", 0.95, 0.96, 0.98, 1.0)
+        if btn(px + pw - 208, ry + 5, 60, 26, "Auto", cur_u ~= "metric" and cur_u ~= "imperial") then ui_sel = 2; B.cfg.units = "auto"; B.save_cfg() end
+        if btn(px + pw - 144, ry + 5, 60, 26, "km/h", cur_u == "metric") then ui_sel = 2; B.cfg.units = "metric"; B.save_cfg() end
+        if btn(px + pw - 80, ry + 5, 60, 26, "mph", cur_u == "imperial") then ui_sel = 2; B.cfg.units = "imperial"; B.save_cfg() end
+        ry += 41
+        if toggle_row(3, if es then "Mini-widget en vivo" else "Live mini-widget", if es then "Radar mientras conduce FSD" else "Show radar while FSD drives", B.cfg.widget_enabled) then
             ui_sel = 3; ui_activate_row(3, 3, 0)
         end
-        if toggle_row(4, if es then "Curvas GPS reales" else "Real GPS curves", if es then "Dobla carriles y ruta en el widget" else "Bend lanes & path along GPS", B.cfg.gps_curves) then
+        if toggle_row(4, if es then "Mostrar siempre" else "Always show widget", if es then "Ver aunque FSD esté apagado" else "Visible even with no mode active", B.cfg.widget_always) then
             ui_sel = 4; ui_activate_row(3, 4, 0)
         end
-        if toggle_row(5, if es then "Puntos en minimapa" else "Minimap car dots", if es then "Coches del radar en mapa de GTA" else "Radar dots on native minimap", B.cfg.minimap_dots) then
+        if toggle_row(5, if es then "Curvas GPS reales" else "Real GPS curves", if es then "Dobla carriles y ruta en el widget" else "Bend lanes & path along GPS", B.cfg.gps_curves) then
             ui_sel = 5; ui_activate_row(3, 5, 0)
+        end
+        if toggle_row(6, if es then "Puntos en minimapa" else "Minimap car dots", if es then "Coches del radar en mapa de GTA" else "Radar dots on native minimap", B.cfg.minimap_dots) then
+            ui_sel = 6; ui_activate_row(3, 6, 0)
         end
         local function step_row(row_idx: number, label: string, show_reset: boolean?)
             local foc = (ui_sel == row_idx)
@@ -2051,21 +2070,21 @@ vise.ui.on_hud(function()
             if btn(px + pw - 58, ry + 3, 32, 26, "+", false) then ui_sel = row_idx; ui_activate_row(3, row_idx, 1) end
             ry += 35
         end
-        step_row(6, string.format(if es then "Escala: %.0f%%" else "Scale: %.0f%%", B.cfg.widget_scale * 100), false)
-        step_row(7, string.format(if es then "Opacidad: %.0f%%" else "Opacity: %.0f%%", B.cfg.glass_alpha * 100), false)
-        step_row(8, if B.cfg.widget_x < 0 then (if es then "Posición X: Auto" else "Widget X: Auto") else string.format(if es then "Posición X: %.0f" else "Widget X: %.0f", B.cfg.widget_x), false)
-        step_row(9, if B.cfg.widget_y < 0 then (if es then "Posición Y: Auto" else "Widget Y: Auto") else string.format(if es then "Posición Y: %.0f" else "Widget Y: %.0f", B.cfg.widget_y), true)
-        -- Row 10: Test toast
-        local f10 = (ui_sel == 10)
-        local h10 = ui_hit(mx, my, px + 16, ry, pw - 32, 28)
-        vise.ui.draw_rect(px + 16, ry, pw - 32, 28, 0.24, 0.42, 0.88, if f10 then 0.45 elseif h10 then 0.34 else 0.22, 9.0)
-        focus_ring(px + 16, ry, pw - 32, 28, 9.0, f10)
+        step_row(7, string.format(if es then "Escala: %.0f%%" else "Scale: %.0f%%", B.cfg.widget_scale * 100), false)
+        step_row(8, string.format(if es then "Opacidad: %.0f%%" else "Opacity: %.0f%%", B.cfg.glass_alpha * 100), false)
+        step_row(9, if B.cfg.widget_x < 0 then (if es then "Posición X: Auto" else "Widget X: Auto") else string.format(if es then "Posición X: %.0f" else "Widget X: %.0f", B.cfg.widget_x), false)
+        step_row(10, if B.cfg.widget_y < 0 then (if es then "Posición Y: Auto" else "Widget Y: Auto") else string.format(if es then "Posición Y: %.0f" else "Widget Y: %.0f", B.cfg.widget_y), true)
+        -- Row 11: Test toast
+        local f11 = (ui_sel == 11)
+        local h11 = ui_hit(mx, my, px + 16, ry, pw - 32, 28)
+        vise.ui.draw_rect(px + 16, ry, pw - 32, 28, 0.24, 0.42, 0.88, if f11 then 0.45 elseif h11 then 0.34 else 0.22, 9.0)
+        focus_ring(px + 16, ry, pw - 32, 28, 9.0, f11)
         draw_text_centered(px + pw * 0.5, ry + 6, if es then "Probar aviso" else "Test toast", 0.96, 0.98, 1.0, 1.0)
-        if clicked and h10 then ui_sel = 10; ui_activate_row(3, 10, 0) end
+        if clicked and h11 then ui_sel = 11; ui_activate_row(3, 11, 0) end
         ry += 33
-        -- Row 11: Debug log
-        if toggle_row(11, if es then "Log de depuración" else "Debug log", if es then "Detalles extra en vise.log" else "Extra events in vise.log", B.cfg.debug_log) then
-            ui_sel = 11; ui_activate_row(3, 11, 0)
+        -- Row 12: Debug log
+        if toggle_row(12, if es then "Log de depuración" else "Debug log", if es then "Detalles extra en vise.log" else "Extra events in vise.log", B.cfg.debug_log) then
+            ui_sel = 12; ui_activate_row(3, 12, 0)
         end
     end
 
