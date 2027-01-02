@@ -1,4 +1,4 @@
--- Coil FSD UI module (scripts/lib/fsd_ui.luau) — v2.4.0
+-- Coil FSD UI module (scripts/lib/fsd_ui.luau) — v2.4.1
 -- Split out from scripts/fsd.luau to stay well under VISE's 256 KB watcher limit
 -- and Luau's 200-local register limit. Zero D3D12/DXGI hooks — renders via VISE's DX12 ImGui HUD.
 -- Credits: Coil FSD (sephirods, MIT); v2.0.0 aircraft UX concepts adapted from
@@ -691,10 +691,37 @@ local function draw_coil_spiral(cx, cy, sz)
     draw_bezier(x0, y0, x1, y1, x2, y2, x3, y3, 0.38, 0.65, 0.98, 0.72, 1.1 * sx, 10)
 end
 
+local ui_dpi = 1.0
+local ui_txt_k = 1.0
+
+local function ui_draw_text(x, y, txt: string, r, g, b, a)
+    local fn = vise.ui.draw_text_px
+    if type(fn) == "function" and math.abs(ui_txt_k - 1.0) >= 0.05 then
+        local drawn = fn(x, y, txt, 14.0 * ui_txt_k, r, g, b, a, 0, 0)
+        if drawn ~= false then
+            return
+        end
+    end
+    vise.ui.draw_text(x, y, txt, r, g, b, a)
+end
+
+local function ui_measure_text(txt: string): (number, number)
+    local fn = vise.ui.measure_text_px
+    if type(fn) == "function" and math.abs(ui_txt_k - 1.0) >= 0.05 then
+        local w, h = fn(txt, 14.0 * ui_txt_k, 0)
+        if B.is_finite(w) and w > 0 then
+            return w, if B.is_finite(h) and h > 0 then h else (14.0 * ui_txt_k)
+        end
+    end
+    local w, h = vise.ui.measure_text(txt)
+    local fb = #txt * 6.5 * ui_txt_k
+    return if B.is_finite(w) and w > 0 then w else fb, if B.is_finite(h) and h > 0 then h else (14.0 * ui_txt_k)
+end
+
 local function draw_glass(x, y, w, h, rad, alpha)
-    vise.ui.draw_rect(x, y + 6, w, h, 0.0, 0.0, 0.0, 0.28 * alpha, rad + 2)
+    vise.ui.draw_rect(x, y + 6.0 * ui_dpi, w, h, 0.0, 0.0, 0.0, 0.28 * alpha, rad + 2.0 * ui_dpi)
     vise.ui.draw_rect(x, y, w, h, 0.07, 0.082, 0.11, alpha, rad)
-    vise.ui.draw_rect_outline(x, y, w, h, 1.0, 1.0, 1.0, 0.10, rad, 1.0)
+    vise.ui.draw_rect_outline(x, y, w, h, 1.0, 1.0, 1.0, 0.10, rad, math.max(1.0, ui_dpi))
 end
 
 local function ui_hit(mx, my, x, y, w, h): boolean
@@ -702,15 +729,16 @@ local function ui_hit(mx, my, x, y, w, h): boolean
 end
 
 local function draw_toggle_pill(x, y, on_val: boolean)
-    local w, h = 38.0, 21.0
+    local k = ui_dpi
+    local w, h = 38.0 * k, 21.0 * k
     if on_val then
         vise.ui.draw_rect(x, y, w, h, 0.243, 0.416, 0.882, 1.0, h * 0.5)
-        vise.ui.draw_rect_outline(x, y, w, h, 0.376, 0.647, 0.980, 0.58, h * 0.5, 1.0)
-        draw_circle_filled(x + w - 9.5, y + h * 0.5, 7.5, 1.0, 1.0, 1.0, 1.0)
+        vise.ui.draw_rect_outline(x, y, w, h, 0.376, 0.647, 0.980, 0.58, h * 0.5, math.max(1.0, k))
+        draw_circle_filled(x + w - 9.5 * k, y + h * 0.5, 7.5 * k, 1.0, 1.0, 1.0, 1.0)
     else
         vise.ui.draw_rect(x, y, w, h, 1.0, 1.0, 1.0, 0.14, h * 0.5)
-        vise.ui.draw_rect_outline(x, y, w, h, 1.0, 1.0, 1.0, 0.09, h * 0.5, 1.0)
-        draw_circle_filled(x + 9.5, y + h * 0.5, 7.5, 0.87, 0.89, 0.93, 1.0)
+        vise.ui.draw_rect_outline(x, y, w, h, 1.0, 1.0, 1.0, 0.09, h * 0.5, math.max(1.0, k))
+        draw_circle_filled(x + 9.5 * k, y + h * 0.5, 7.5 * k, 0.87, 0.89, 0.93, 1.0)
     end
 end
 
@@ -724,9 +752,8 @@ local function state_rgb(sid: string): (number, number, number)
 end
 
 local function draw_text_centered(cx, y, txt: string, r, g, b, a)
-    local tw = vise.ui.measure_text(txt)
-    local w = if B.is_finite(tw) and tw > 0 then tw else (#txt * 6.5)
-    vise.ui.draw_text(cx - w * 0.5, y, txt, r, g, b, a)
+    local tw = ui_measure_text(txt)
+    ui_draw_text(cx - tw * 0.5, y, txt, r, g, b, a)
 end
 
 local ui_metric_cached = true
@@ -957,21 +984,21 @@ local function draw_aircraft_box(ox, oy, rw, rh, is_heli: boolean)
 
     -- Corner telemetry pills (ALT bottom-left, HDG bottom-right)
     local alt_txt = "ALT " .. fmt_alt_m(alt_m)
-    local aw, ah = vise.ui.measure_text(alt_txt)
-    local a_bw = (if B.is_finite(aw) and aw > 0 then aw else #alt_txt * 6.5) + 10.0
-    local a_bh = (if B.is_finite(ah) and ah > 0 then ah else 14.0) + 4.0
-    local ay0 = oy + rh - 6.0 - a_bh
-    vise.ui.draw_rect(ox + 7.0, ay0, a_bw, a_bh, 0.04, 0.06, 0.10, 0.82, 5.0)
-    vise.ui.draw_text(ox + 12.0, ay0 + 2.0, alt_txt, 0.82, 0.91, 1.0, 1.0)
+    local aw, ah = ui_measure_text(alt_txt)
+    local a_bw = aw + 10.0 * ui_txt_k
+    local a_bh = ah + 4.0 * ui_txt_k
+    local ay0 = oy + rh - 6.0 * ui_txt_k - a_bh
+    vise.ui.draw_rect(ox + 7.0 * ui_txt_k, ay0, a_bw, a_bh, 0.04, 0.06, 0.10, 0.82, 5.0 * ui_txt_k)
+    ui_draw_text(ox + 12.0 * ui_txt_k, ay0 + 2.0 * ui_txt_k, alt_txt, 0.82, 0.91, 1.0, 1.0)
 
     local hdg_txt = "HDG " .. fmt_hdg_deg(hdg_deg)
-    local hw_t, hh_t = vise.ui.measure_text(hdg_txt)
-    local h_bw = (if B.is_finite(hw_t) and hw_t > 0 then hw_t else #hdg_txt * 6.5) + 10.0
-    local h_bh = (if B.is_finite(hh_t) and hh_t > 0 then hh_t else 14.0) + 4.0
-    local hy0 = oy + rh - 6.0 - h_bh
-    local hx0 = ox + rw - 7.0 - h_bw
-    vise.ui.draw_rect(hx0, hy0, h_bw, h_bh, 0.04, 0.06, 0.10, 0.82, 5.0)
-    vise.ui.draw_text(hx0 + 5.0, hy0 + 2.0, hdg_txt, 0.72, 0.82, 0.96, 1.0)
+    local hw_t, hh_t = ui_measure_text(hdg_txt)
+    local h_bw = hw_t + 10.0 * ui_txt_k
+    local h_bh = hh_t + 4.0 * ui_txt_k
+    local hy0 = oy + rh - 6.0 * ui_txt_k - h_bh
+    local hx0 = ox + rw - 7.0 * ui_txt_k - h_bw
+    vise.ui.draw_rect(hx0, hy0, h_bw, h_bh, 0.04, 0.06, 0.10, 0.82, 5.0 * ui_txt_k)
+    ui_draw_text(hx0 + 5.0 * ui_txt_k, hy0 + 2.0 * ui_txt_k, hdg_txt, 0.72, 0.82, 0.96, 1.0)
 
     vise.ui.pop_clip_rect()
     vise.ui.draw_rect_outline(ox, oy, rw, rh, 1.0, 1.0, 1.0, 0.08, 14.0, 1.0)
@@ -1540,9 +1567,9 @@ local function draw_radar_box(ox, oy, rw, rh, dt: number)
     local gtxt = if B.get_ui_last_gap_m() < 900.0
         then (if ui_use_metric() then string.format("%.0f m", B.get_ui_last_gap_m()) else string.format("%.0f ft", B.get_ui_last_gap_m() * 3.28084))
         else "--"
-    local gw, gh = vise.ui.measure_text(gtxt)
-    local gx1, gy1 = ox + rw - 7, oy + rh - 6
-    local gx0, gy0 = gx1 - (if B.is_finite(gw) and gw > 0 then gw else 24) - 10, gy1 - (if B.is_finite(gh) and gh > 0 then gh else 14) - 4
+    local gw, gh = ui_measure_text(gtxt)
+    local gx1, gy1 = ox + rw - 7.0 * ui_txt_k, oy + rh - 6.0 * ui_txt_k
+    local gx0, gy0 = gx1 - gw - 10.0 * ui_txt_k, gy1 - gh - 4.0 * ui_txt_k
     local gbr, gbg, gbb = 0.05, 0.06, 0.08
     local gtr, gtg, gtb = 0.64, 0.68, 0.75
     if B.get_ui_last_gap_m() < 6.0 then
@@ -1552,8 +1579,8 @@ local function draw_radar_box(ox, oy, rw, rh, dt: number)
         gbr, gbg, gbb = 0.42, 0.28, 0.04
         gtr, gtg, gtb = 1.0, 0.88, 0.62
     end
-    vise.ui.draw_rect(gx0, gy0, gx1 - gx0, gy1 - gy0, gbr, gbg, gbb, 0.82, 5.0)
-    vise.ui.draw_text(gx0 + 5, gy0 + 2, gtxt, gtr, gtg, gtb, 1.0)
+    vise.ui.draw_rect(gx0, gy0, gx1 - gx0, gy1 - gy0, gbr, gbg, gbb, 0.82, 5.0 * ui_txt_k)
+    ui_draw_text(gx0 + 5.0 * ui_txt_k, gy0 + 2.0 * ui_txt_k, gtxt, gtr, gtg, gtb, 1.0)
 
     vise.ui.pop_clip_rect()
     vise.ui.draw_rect_outline(ox, oy, rw, rh, 1.0, 1.0, 1.0, 0.08, 14.0, 1.0)
@@ -1576,11 +1603,14 @@ vise.ui.on_hud(function()
     ui_mouse_click = false
     local es = B.cfg.language == "es"
     local alpha = B.cfg.glass_alpha
+    local k = B.clamp(vh / 1080.0, 0.75, 2.5)
+    ui_dpi = k
 
     -- 1. Draggable Mini-Widget (shown while FSD drives, or while F1 panel is open so it can be positioned)
     if B.cfg.widget_enabled and (B.state.auto == 2 or (B.cfg.widget_always and B.state.car ~= nil) or B.get_ui_panel_open()) then
         local st: any = B.state
-        local s = B.cfg.widget_scale
+        local s = B.cfg.widget_scale * k
+        ui_txt_k = s
         local is_boat_hud = (B.state.kind == 3)
         local is_heli_hud = (B.state.kind == 4)
         local is_plane_hud = (B.state.kind == 5)
@@ -1589,10 +1619,10 @@ vise.ui.on_hud(function()
         local show_nav = (not is_air_hud) and (B.state.auto == 2 or (B.cfg.widget_always and B.state.car ~= nil)) and gps_act
         local nav_h = if show_nav then 34.0 else 0.0
         local w, h = 256.0 * s, (254.0 + nav_h) * s
-        local x = if B.cfg.widget_x < 0 then (vw - w - 28.0) else B.cfg.widget_x
-        local y = if B.cfg.widget_y < 0 then (vh - h - 28.0) else B.cfg.widget_y
-        x = B.clamp(x, 8.0, math.max(8.0, vw - w - 8.0))
-        y = B.clamp(y, 8.0, math.max(8.0, vh - h - 8.0))
+        local x = if B.cfg.widget_x < 0 then (vw - w - 28.0 * k) else B.cfg.widget_x
+        local y = if B.cfg.widget_y < 0 then (vh - h - 28.0 * k) else B.cfg.widget_y
+        x = B.clamp(x, 8.0 * k, math.max(8.0 * k, vw - w - 8.0 * k))
+        y = B.clamp(y, 8.0 * k, math.max(8.0 * k, vh - h - 8.0 * k))
 
         if B.get_ui_panel_open() then
             if clicked and ui_hit(mx, my, x, y, w, 52.0 * s) then
@@ -1634,7 +1664,7 @@ vise.ui.on_hud(function()
         vise.ui.push_clip_rect(x + 50.0 * s, y + 8.0 * s, math.max(10.0, hdr_right - (x + 54.0 * s)), 46.0 * s)
         local is_metric = ui_use_metric()
         local spd_disp = if is_metric then B.get_ui_last_speed_kmh() else (B.get_ui_last_speed_kmh() * 0.621371)
-        vise.ui.draw_text(x + 54.0 * s, y + 14.0 * s, string.format(if is_metric then "%.0f km/h" else "%.0f mph", spd_disp), 1.0, 1.0, 1.0, 1.0)
+        ui_draw_text(x + 54.0 * s, y + 14.0 * s, string.format(if is_metric then "%.0f km/h" else "%.0f mph", spd_disp), 1.0, 1.0, 1.0, 1.0)
         local mnames = { "Street (100%)", "Cruise (+25%)", "Fast (+55%)", "Race (max)" }
         local mlbl = if is_boat_hud
             then (if engaged then (if es then "Modo barco" else "Boat mode") else (if es then "Barco" else "Boat"))
@@ -1644,20 +1674,20 @@ vise.ui.on_hud(function()
             then (if engaged then (if es then "Modo avión" else "Plane mode") else (if es then "Avión" else "Plane"))
             elseif engaged then (mnames[B.clamp(B.get_ap_speed_mode(), 1, 4)] or "Fast")
             else (if es then "En espera" else "Standby")
-        vise.ui.draw_text(x + 54.0 * s, y + 32.0 * s, mlbl, if engaged then 0.50 else 0.56, if engaged then 0.69 else 0.60, if engaged then 1.0 else 0.65, 1.0)
+        ui_draw_text(x + 54.0 * s, y + 32.0 * s, mlbl, if engaged then 0.50 else 0.56, if engaged then 0.69 else 0.60, if engaged then 1.0 else 0.65, 1.0)
         vise.ui.pop_clip_rect()
 
         if is_air_hud then
             local apx = x + w - air_pw - 12.0 * s
             local alt_val = math.max(0.0, tonumber(st.alt_m) or 0.0)
             vise.ui.draw_rect(apx, ly, air_pw, lh, 0.07, 0.12, 0.22, 0.90, 6.0 * s)
-            vise.ui.draw_rect_outline(apx, ly, air_pw, lh, 0.38, 0.65, 0.98, 0.45, 6.0 * s, 1.1)
-            draw_text_centered(apx + air_pw * 0.5, ly + 3.0, "ALT", 0.60, 0.78, 1.0, 1.0)
+            vise.ui.draw_rect_outline(apx, ly, air_pw, lh, 0.38, 0.65, 0.98, 0.45, 6.0 * s, math.max(1.0, 1.1 * s))
+            draw_text_centered(apx + air_pw * 0.5, ly + 3.0 * s, "ALT", 0.60, 0.78, 1.0, 1.0)
             draw_text_centered(apx + air_pw * 0.5, ly + lh * 0.48, fmt_alt_m(alt_val), 0.95, 0.97, 1.0, 1.0)
         elseif not is_special_hud then
             vise.ui.draw_rect(lx, ly, lw, lh, 0.96, 0.96, 0.97, 1.0, 5.0 * s)
-            vise.ui.draw_rect_outline(lx, ly, lw, lh, 0.13, 0.15, 0.18, 1.0, 5.0 * s, 1.3)
-            draw_text_centered(lx + lw * 0.5, ly + 3.0, if is_metric then "LIM" else "MAX", 0.08, 0.09, 0.12, 1.0)
+            vise.ui.draw_rect_outline(lx, ly, lw, lh, 0.13, 0.15, 0.18, 1.0, 5.0 * s, math.max(1.0, 1.3 * s))
+            draw_text_centered(lx + lw * 0.5, ly + 3.0 * s, if is_metric then "LIM" else "MAX", 0.08, 0.09, 0.12, 1.0)
             local ltxt = if B.get_ui_last_limit_kmh() > 1.0
                 then (if is_metric then string.format("%.0f", B.get_ui_last_limit_kmh()) else string.format("%.0f", math.floor((B.get_ui_last_limit_kmh() * 0.621371) / 5.0 + 0.5) * 5.0))
                 else "--"
@@ -1688,11 +1718,10 @@ vise.ui.on_hud(function()
                 elseif code == 2 or code == 4 or code == 5 then nav_txt = if side == 2 then (if es then "Gira izq." else "Turn left") else (if es then "Gira der." else "Turn right")
                 end
             end
-            vise.ui.draw_text(x + 42.0 * s, ny + (nh - 14.0) * 0.5, nav_txt, 0.94, 0.96, 0.99, 1.0)
+            ui_draw_text(x + 42.0 * s, ny + (nh - 14.0 * s) * 0.5, nav_txt, 0.94, 0.96, 0.99, 1.0)
             local dstr = fmt_dist_m(tdist)
-            local dw = vise.ui.measure_text(dstr)
-            local dw_n = if B.is_finite(dw) and dw > 0 then dw else (#dstr * 6.5)
-            vise.ui.draw_text(x + w - 18.0 * s - dw_n, ny + (nh - 14.0) * 0.5, dstr, 0.62, 0.78, 1.0, 1.0)
+            local dw = ui_measure_text(dstr)
+            ui_draw_text(x + w - 18.0 * s - dw, ny + (nh - 14.0 * s) * 0.5, dstr, 0.62, 0.78, 1.0, 1.0)
             rbox_y = y + (58.0 + nav_h) * s
         end
 
@@ -1713,29 +1742,29 @@ vise.ui.on_hud(function()
         elseif B.get_ui_status_id() == "parking" then st_txt = if es then "Aparcando" else "Parking"
         end
         draw_circle_filled(x + 19.0 * s, y + h - 18.0 * s, 4.0 * s, rr, rg, rb, 1.0)
-        vise.ui.draw_text(x + 29.0 * s, y + h - 26.0 * s, st_txt, 0.90, 0.92, 0.95, 1.0)
+        ui_draw_text(x + 29.0 * s, y + h - 26.0 * s, st_txt, 0.90, 0.92, 0.95, 1.0)
         if B.get_ui_panel_open() then
             local dtxt = if es then "Mover" else "Drag"
-            local dw = vise.ui.measure_text(dtxt)
-            vise.ui.draw_text(x + w - 14.0 * s - (if B.is_finite(dw) and dw > 0 then dw else 30.0), y + h - 26.0 * s, dtxt, 0.45, 0.50, 0.58, 1.0)
+            local dw = ui_measure_text(dtxt)
+            ui_draw_text(x + w - 14.0 * s - dw, y + h - 26.0 * s, dtxt, 0.45, 0.50, 0.58, 1.0)
         elseif B.get_ui_last_dest_left_m() >= 0.0 then
             local rtxt = fmt_dist_m(B.get_ui_last_dest_left_m())
-            local rw_t = vise.ui.measure_text(rtxt)
-            local rw_n = math.max(if B.is_finite(rw_t) and rw_t > 0 then rw_t else 0.0, #rtxt * 7.2)
-            vise.ui.draw_text(x + w - 16.0 * s - rw_n, y + h - 26.0 * s, rtxt, 0.58, 0.64, 0.72, 1.0)
+            local rw_t = ui_measure_text(rtxt)
+            ui_draw_text(x + w - 16.0 * s - rw_t, y + h - 26.0 * s, rtxt, 0.58, 0.64, 0.72, 1.0)
         end
     end
 
     -- 2. Optional Coil FSD Pill Toast (top-center; OFF by default; smooth 180 ms fade)
+    ui_txt_k = k
     if B.get_ui_toast_title() ~= nil and B.get_now_ms() < B.get_ui_toast_until_ms() then
         local t1 = B.get_ui_toast_title() :: string
         local t2 = B.get_ui_toast_sub()
-        local w1 = vise.ui.measure_text(t1)
-        local w2 = if #t2 > 0 then vise.ui.measure_text(t2) else 0
-        local tw = math.max(if B.is_finite(w1) then w1 else #t1 * 7, if B.is_finite(w2) then w2 else #t2 * 7)
-        local pw = tw + 68.0
-        local ph = if #t2 > 0 then 44.0 else 34.0
-        local tx, ty = (vw - pw) * 0.5, 34.0
+        local w1 = ui_measure_text(t1)
+        local w2 = if #t2 > 0 then ui_measure_text(t2) else 0
+        local tw = math.max(w1, w2)
+        local pw = tw + 68.0 * k
+        local ph = (if #t2 > 0 then 44.0 else 34.0) * k
+        local tx, ty = (vw - pw) * 0.5, 34.0 * k
         local ar, ag, ab = 0.24, 0.42, 0.88
         if B.get_ui_toast_color() == "amber" then ar, ag, ab = 0.96, 0.62, 0.04
         elseif B.get_ui_toast_color() == "red" then ar, ag, ab = 0.94, 0.27, 0.27
@@ -1745,70 +1774,87 @@ vise.ui.on_hud(function()
         local fade_k = B.clamp(math.min((B.get_now_ms() - from_ms) / 180.0, (B.get_ui_toast_until_ms() - B.get_now_ms()) / 180.0), 0.0, 1.0)
         local ta = alpha * fade_k
         draw_glass(tx, ty, pw, ph, ph * 0.5, ta)
-        vise.ui.draw_rect_outline(tx, ty, pw, ph, ar, ag, ab, 0.45 * fade_k, ph * 0.5, 1.1)
-        draw_circle_filled(tx + 16, ty + ph * 0.5, 4.0, ar, ag, ab, fade_k)
-        draw_steering_wheel(tx + 34, ty + ph * 0.5, 8.0, ar, ag, ab, 0.92, 0.94, 0.97)
+        vise.ui.draw_rect_outline(tx, ty, pw, ph, ar, ag, ab, 0.45 * fade_k, ph * 0.5, math.max(1.0, 1.1 * k))
+        draw_circle_filled(tx + 16.0 * k, ty + ph * 0.5, 4.0 * k, ar, ag, ab, fade_k)
+        draw_steering_wheel(tx + 34.0 * k, ty + ph * 0.5, 8.0 * k, ar, ag, ab, 0.92, 0.94, 0.97)
         if #t2 > 0 then
-            vise.ui.draw_text(tx + 50, ty + 6, t1, 1.0, 1.0, 1.0, fade_k)
-            vise.ui.draw_text(tx + 50, ty + 23, t2, 0.62, 0.66, 0.72, fade_k)
+            ui_draw_text(tx + 50.0 * k, ty + 6.0 * k, t1, 1.0, 1.0, 1.0, fade_k)
+            ui_draw_text(tx + 50.0 * k, ty + 23.0 * k, t2, 0.62, 0.66, 0.72, fade_k)
         else
-            vise.ui.draw_text(tx + 50, ty + 9, t1, 1.0, 1.0, 1.0, fade_k)
+            ui_draw_text(tx + 50.0 * k, ty + 9.0 * k, t1, 1.0, 1.0, 1.0, fade_k)
         end
     else
         B.set_ui_toast_title(nil)
     end
 
-    -- 3. Standalone Coil FSD Settings Panel (F1)
+    -- 3. Standalone Coil FSD Settings Panel (F1) — resolution-scaled relative to 1080p
     if not B.get_ui_panel_open() then return end
     local pw, ph = 384.0, 674.0
+    local pws, phs = pw * k, ph * k
     if ui_panel_x < 0 then
-        ui_panel_x = math.max(20.0, vw - pw - 28.0)
+        ui_panel_x = math.max(20.0 * k, vw - pws - 28.0 * k)
     end
-    local px = B.clamp(ui_panel_x, 8.0, math.max(8.0, vw - pw - 8.0))
-    local py = B.clamp(ui_panel_y, 8.0, math.max(8.0, vh - ph - 8.0))
+    local px = B.clamp(ui_panel_x, 8.0 * k, math.max(8.0 * k, vw - pws - 8.0 * k))
+    local py = B.clamp(ui_panel_y, 8.0 * k, math.max(8.0 * k, vh - phs - 8.0 * k))
 
     -- Drag panel by header
-    if clicked and ui_hit(mx, my, px, py, pw - 60, 56) then
+    if clicked and ui_hit(mx, my, px, py, (pw - 60.0) * k, 56.0 * k) then
         ui_panel_drag = true
         ui_pdrag_ox, ui_pdrag_oy = mx - px, my - py
     end
     if ui_panel_drag then
         if ui_mouse_down then
-            ui_panel_x = B.clamp(mx - ui_pdrag_ox, 8.0, math.max(8.0, vw - pw - 8.0))
-            ui_panel_y = B.clamp(my - ui_pdrag_oy, 8.0, math.max(8.0, vh - ph - 8.0))
+            ui_panel_x = B.clamp(mx - ui_pdrag_ox, 8.0 * k, math.max(8.0 * k, vw - pws - 8.0 * k))
+            ui_panel_y = B.clamp(my - ui_pdrag_oy, 8.0 * k, math.max(8.0 * k, vh - phs - 8.0 * k))
             px, py = ui_panel_x, ui_panel_y
         else
             ui_panel_drag = false
         end
     end
 
-    draw_glass(px, py, pw, ph, 22.0, alpha)
+    local function pr(dx, dy, dw, dh, r, g, b, a, rad)
+        vise.ui.draw_rect(px + dx * k, py + dy * k, dw * k, dh * k, r, g, b, a, (rad or 0.0) * k)
+    end
+    local function po(dx, dy, dw, dh, r, g, b, a, rad, th)
+        vise.ui.draw_rect_outline(px + dx * k, py + dy * k, dw * k, dh * k, r, g, b, a, (rad or 0.0) * k, math.max(1.0, (th or 1.0) * k))
+    end
+    local function pt(dx, dy, txt, r, g, b, a)
+        ui_draw_text(px + dx * k, py + dy * k, txt, r, g, b, a)
+    end
+    local function ptc(cx_o, dy, txt, r, g, b, a)
+        draw_text_centered(px + cx_o * k, py + dy * k, txt, r, g, b, a)
+    end
+    local function phit(dx, dy, dw, dh): boolean
+        return ui_hit(mx, my, px + dx * k, py + dy * k, dw * k, dh * k)
+    end
 
-    -- Header: Coil spiral + Coil FSD v2.4.0 + close key chip
-    draw_circle_filled(px + 32, py + 30, 17.0, 0.24, 0.42, 0.88, 0.22)
-    draw_circle_outline(px + 32, py + 30, 17.0, 0.38, 0.65, 0.98, 0.52, 1.0, 24)
-    draw_coil_spiral(px + 32, py + 30, 19.0)
-    vise.ui.draw_text(px + 58, py + 13, "Coil FSD  v2.4.0", 1.0, 1.0, 1.0, 1.0)
-    vise.ui.draw_text(px + 58, py + 32, "Full Self-Driving · VISE", 0.55, 0.59, 0.65, 1.0)
+    draw_glass(px, py, pws, phs, 22.0 * k, alpha)
+
+    -- Header: Coil spiral + Coil FSD v2.4.1 + close key chip
+    draw_circle_filled(px + 32.0 * k, py + 30.0 * k, 17.0 * k, 0.24, 0.42, 0.88, 0.22)
+    draw_circle_outline(px + 32.0 * k, py + 30.0 * k, 17.0 * k, 0.38, 0.65, 0.98, 0.52, math.max(1.0, k), 24)
+    draw_coil_spiral(px + 32.0 * k, py + 30.0 * k, 19.0 * k)
+    pt(58, 13, "Coil FSD  v2.4.1", 1.0, 1.0, 1.0, 1.0)
+    pt(58, 32, "Full Self-Driving · VISE", 0.55, 0.59, 0.65, 1.0)
 
     local close_txt = vk_label(B.cfg.menu_vk)
-    local close_tw = vise.ui.measure_text(close_txt)
-    local cw, ch = math.max(36.0, (if B.is_finite(close_tw) and close_tw > 0 then close_tw else #close_txt * 6.5) + 16.0), 24.0
-    local cx, cy = px + pw - 16.0 - cw, py + 18.0
-    local close_hov = ui_hit(mx, my, cx, cy, cw, ch)
-    vise.ui.draw_rect(cx, cy, cw, ch, 1.0, 1.0, 1.0, if close_hov then 0.16 else 0.08, 7.0)
-    draw_text_centered(cx + cw * 0.5, cy + 5, close_txt, 0.85, 0.88, 0.93, 1.0)
+    local close_tw = ui_measure_text(close_txt) / k
+    local cw, ch = math.max(36.0, close_tw + 16.0), 24.0
+    local cx, cy = pw - 16.0 - cw, 18.0
+    local close_hov = phit(cx, cy, cw, ch)
+    pr(cx, cy, cw, ch, 1.0, 1.0, 1.0, if close_hov then 0.16 else 0.08, 7.0)
+    ptc(cx + cw * 0.5, cy + 5, close_txt, 0.85, 0.88, 0.93, 1.0)
     if clicked and close_hov then
         ui_block_until_ms = B.get_now_ms() + 250.0
         ui_set_panel_open(false)
         return
     end
 
-    vise.ui.draw_line(px + 16, py + 58, px + pw - 16, py + 58, 1.0, 1.0, 1.0, 0.08, 1.0)
+    vise.ui.draw_line(px + 16.0 * k, py + 58.0 * k, px + (pw - 16.0) * k, py + 58.0 * k, 1.0, 1.0, 1.0, 0.08, math.max(1.0, k))
 
     -- Segmented tabs
-    local tx, ty, tw_all = px + 16, py + 68, pw - 32
-    vise.ui.draw_rect(tx, ty, tw_all, 32, 1.0, 1.0, 1.0, 0.045, 10.0)
+    local tx, ty, tw_all = 16, 68, pw - 32
+    pr(tx, ty, tw_all, 32, 1.0, 1.0, 1.0, 0.045, 10.0)
     local tlabels = {
         if es then "Conducción" else "Driving",
         if es then "Controles" else "Controls",
@@ -1817,13 +1863,13 @@ vise.ui.on_hud(function()
     local sw = (tw_all - 8) / 3.0
     for i = 1, 3 do
         local bx = tx + 4 + (i - 1) * sw
-        local tab_hov = ui_hit(mx, my, bx, ty + 4, sw, 24)
+        local tab_hov = phit(bx, ty + 4, sw, 24)
         if ui_tab == i then
-            vise.ui.draw_rect(bx, ty + 4, sw, 24, 1.0, 1.0, 1.0, 0.14, 8.0)
+            pr(bx, ty + 4, sw, 24, 1.0, 1.0, 1.0, 0.14, 8.0)
         elseif tab_hov then
-            vise.ui.draw_rect(bx, ty + 4, sw, 24, 1.0, 1.0, 1.0, 0.07, 8.0)
+            pr(bx, ty + 4, sw, 24, 1.0, 1.0, 1.0, 0.07, 8.0)
         end
-        draw_text_centered(bx + sw * 0.5, ty + 9, tlabels[i], if ui_tab == i then 1.0 else 0.56, if ui_tab == i then 1.0 else 0.60, if ui_tab == i then 1.0 else 0.66, 1.0)
+        ptc(bx + sw * 0.5, ty + 9, tlabels[i], if ui_tab == i then 1.0 else 0.56, if ui_tab == i then 1.0 else 0.60, if ui_tab == i then 1.0 else 0.66, 1.0)
         if clicked and tab_hov then
             ui_tab = i
             ui_sel = 1
@@ -1831,34 +1877,34 @@ vise.ui.on_hud(function()
         end
     end
 
-    local ry = py + 114
+    local ry = 114
     local function btn(bx, by, bw, bh, label, active: boolean): boolean
-        local hov = ui_hit(mx, my, bx, by, bw, bh)
+        local hov = phit(bx, by, bw, bh)
         if active then
-            vise.ui.draw_rect(bx, by, bw, bh, 0.24, 0.42, 0.88, if hov then 0.92 else 0.36, 9.0)
-            vise.ui.draw_rect_outline(bx, by, bw, bh, 0.38, 0.65, 0.98, 0.72, 9.0, 1.0)
+            pr(bx, by, bw, bh, 0.24, 0.42, 0.88, if hov then 0.92 else 0.36, 9.0)
+            po(bx, by, bw, bh, 0.38, 0.65, 0.98, 0.72, 9.0, 1.0)
         else
-            vise.ui.draw_rect(bx, by, bw, bh, 1.0, 1.0, 1.0, if hov then 0.12 else 0.055, 9.0)
-            vise.ui.draw_rect_outline(bx, by, bw, bh, 1.0, 1.0, 1.0, 0.09, 9.0, 1.0)
+            pr(bx, by, bw, bh, 1.0, 1.0, 1.0, if hov then 0.12 else 0.055, 9.0)
+            po(bx, by, bw, bh, 1.0, 1.0, 1.0, 0.09, 9.0, 1.0)
         end
-        draw_text_centered(bx + bw * 0.5, by + (bh - 14) * 0.5, label, 0.95, 0.97, 1.0, 1.0)
+        ptc(bx + bw * 0.5, by + (bh - 14) * 0.5, label, 0.95, 0.97, 1.0, 1.0)
         return clicked and hov
     end
 
     local function focus_ring(rx, ryy, rw, rh, rad, focused: boolean)
         if focused then
-            vise.ui.draw_rect_outline(rx, ryy, rw, rh, 0.38, 0.65, 0.98, 0.92, rad, 1.8)
+            po(rx, ryy, rw, rh, 0.38, 0.65, 0.98, 0.92, rad, 1.8)
         end
     end
 
     local function toggle_row(row_idx: number, title, desc, val: boolean): boolean
         local foc = (ui_sel == row_idx)
-        local hov = ui_hit(mx, my, px + 16, ry, pw - 32, 44)
-        vise.ui.draw_rect(px + 16, ry, pw - 32, 44, 1.0, 1.0, 1.0, if foc then 0.09 elseif hov then 0.08 else 0.04, 12.0)
-        focus_ring(px + 16, ry, pw - 32, 44, 12.0, foc)
-        vise.ui.draw_text(px + 28, ry + 6, title, 0.95, 0.96, 0.98, 1.0)
-        vise.ui.draw_text(px + 28, ry + 23, desc, 0.55, 0.59, 0.65, 1.0)
-        draw_toggle_pill(px + pw - 66, ry + 11, val)
+        local hov = phit(16, ry, pw - 32, 44)
+        pr(16, ry, pw - 32, 44, 1.0, 1.0, 1.0, if foc then 0.09 elseif hov then 0.08 else 0.04, 12.0)
+        focus_ring(16, ry, pw - 32, 44, 12.0, foc)
+        pt(28, ry + 6, title, 0.95, 0.96, 0.98, 1.0)
+        pt(28, ry + 23, desc, 0.55, 0.59, 0.65, 1.0)
+        draw_toggle_pill(px + (pw - 66) * k, py + (ry + 11) * k, val)
         local hit = clicked and hov
         ry += 49
         return hit
@@ -1875,9 +1921,9 @@ vise.ui.on_hud(function()
             local bmode = B.clamp(B.get_ap_speed_mode(), 1, 3)
             local bpw = (pw - 32 - 8) / 3.0
             local bnames = if es then { "Paseo", "Hurry", "Race" } else { "Cruise", "Hurry", "Race" }
-            focus_ring(px + 14, ry - 2, pw - 28, 34, 11.0, ui_sel == 2)
+            focus_ring(14, ry - 2, pw - 28, 34, 11.0, ui_sel == 2)
             for bm = 1, 3 do
-                if btn(px + 16 + (bm - 1) * (bpw + 4), ry, bpw, 30, bnames[bm], bmode == bm) then
+                if btn(16 + (bm - 1) * (bpw + 4), ry, bpw, 30, bnames[bm], bmode == bm) then
                     ui_sel = 2; B.cfg.default_mode = bm; B.set_ap_speed_mode(bm)
                     if B.state.auto == 2 then B.set_ap_pace_changed(true) end
                     B.save_cfg()
@@ -1893,16 +1939,16 @@ vise.ui.on_hud(function()
                 if ui_use_metric() then "Hurry: ~80 km/h · gentle docking within 80 m" else "Hurry: ~50 mph · gentle docking within 80 m",
                 "Race: AI max speed · gentle docking within 80 m",
             }
-            vise.ui.draw_text(px + 20, ry, bdescs[bmode], 0.56, 0.62, 0.72, 1.0)
+            pt(20, ry, bdescs[bmode], 0.56, 0.62, 0.72, 1.0)
             ry += 20
         elseif vk == 4 then
             local hs = ({ 110, 160, 210, 240 })[B.clamp(B.get_ap_speed_mode(), 1, 4)] or 160
             local hs_s = if ui_use_metric() then string.format("%d km/h", hs) else string.format("%.0f mph", hs * 0.621371)
-            vise.ui.draw_rect(px + 16, ry, pw - 32, 30, 0.18, 0.34, 0.68, 0.24, 9.0)
-            vise.ui.draw_rect_outline(px + 16, ry, pw - 32, 30, 0.38, 0.65, 0.98, 0.58, 9.0, 1.0)
-            focus_ring(px + 14, ry - 2, pw - 28, 34, 11.0, ui_sel == 2)
-            draw_text_centered(px + pw * 0.5, ry + 8, (if es then "Modo heli · Crucero " else "Heli mode · Cruise ") .. hs_s, 0.88, 0.95, 1.0, 1.0)
-            if clicked and ui_hit(mx, my, px + 16, ry, pw - 32, 30) then ui_sel = 2; ui_activate_row(1, 2, 1) end
+            pr(16, ry, pw - 32, 30, 0.18, 0.34, 0.68, 0.24, 9.0)
+            po(16, ry, pw - 32, 30, 0.38, 0.65, 0.98, 0.58, 9.0, 1.0)
+            focus_ring(14, ry - 2, pw - 28, 34, 11.0, ui_sel == 2)
+            ptc(pw * 0.5, ry + 8, (if es then "Modo heli · Crucero " else "Heli mode · Cruise ") .. hs_s, 0.88, 0.95, 1.0, 1.0)
+            if clicked and phit(16, ry, pw - 32, 30) then ui_sel = 2; ui_activate_row(1, 2, 1) end
             ry += 35
             -- Altitude preset pills (40 / 80 / 130 / 200 m; live via LB + D-Pad Up/Down too)
             local alts = { 40, 80, 130, 200 }
@@ -1912,7 +1958,7 @@ vise.ui.on_hud(function()
                 local av = alts[ai]
                 local albl = if ui_use_metric() then string.format("%d m", av) else string.format("%.0f ft", av * 3.28084)
                 local active = math.abs(cur_alt - av) < 15
-                if btn(px + 16 + (ai - 1) * (apw + 4), ry, apw, 24, albl, active) then
+                if btn(16 + (ai - 1) * (apw + 4), ry, apw, 24, albl, active) then
                     B.cfg.heli_alt = av
                     B.save_cfg()
                     B.emit_event("fsd:cmd", { cmd = "set_heli_alt", val = av })
@@ -1923,9 +1969,9 @@ vise.ui.on_hud(function()
             local pmode = B.clamp(B.get_ap_speed_mode(), 1, 3)
             local ppw = (pw - 32 - 8) / 3.0
             local pnames = { "Low", "Mid", "High" }
-            focus_ring(px + 14, ry - 2, pw - 28, 34, 11.0, ui_sel == 2)
+            focus_ring(14, ry - 2, pw - 28, 34, 11.0, ui_sel == 2)
             for pm = 1, 3 do
-                if btn(px + 16 + (pm - 1) * (ppw + 4), ry, ppw, 30, pnames[pm], pmode == pm) then
+                if btn(16 + (pm - 1) * (ppw + 4), ry, ppw, 30, pnames[pm], pmode == pm) then
                     ui_sel = 2; B.cfg.default_mode = pm; B.set_ap_speed_mode(pm)
                     if B.state.auto == 2 then B.set_ap_pace_changed(true) end
                     B.save_cfg()
@@ -1941,14 +1987,14 @@ vise.ui.on_hud(function()
                 if ui_use_metric() then "Mid: balanced cruise · smooth descent to 100 m" else "Mid: balanced cruise · smooth descent to 330 ft",
                 if ui_use_metric() then "High: top speed · smooth descent to 100 m" else "High: top speed · smooth descent to 330 ft",
             }
-            vise.ui.draw_text(px + 20, ry, pdescs[pmode], 0.56, 0.62, 0.72, 1.0)
+            pt(20, ry, pdescs[pmode], 0.56, 0.62, 0.72, 1.0)
             ry += 20
         else
             local mpw = (pw - 32 - 12) / 4.0
             local mnames = { "Street", "Cruise", "Fast", "Race" }
-            focus_ring(px + 14, ry - 2, pw - 28, 34, 11.0, ui_sel == 2)
+            focus_ring(14, ry - 2, pw - 28, 34, 11.0, ui_sel == 2)
             for m = 1, 4 do
-                if btn(px + 16 + (m - 1) * (mpw + 4), ry, mpw, 30, mnames[m], B.get_ap_speed_mode() == m) then
+                if btn(16 + (m - 1) * (mpw + 4), ry, mpw, 30, mnames[m], B.get_ap_speed_mode() == m) then
                     ui_sel = 2; B.cfg.default_mode = m; B.set_ap_speed_mode(m)
                     if B.state.auto == 2 then B.set_ap_pace_changed(true) end
                     B.save_cfg()
@@ -1966,7 +2012,7 @@ vise.ui.on_hud(function()
                 "Fast: +55% over limit · ignores red lights",
                 "Race: no limit · ignores red lights",
             }
-            vise.ui.draw_text(px + 20, ry, mdescs[B.clamp(B.get_ap_speed_mode(), 1, 4)], 0.56, 0.62, 0.72, 1.0)
+            pt(20, ry, mdescs[B.clamp(B.get_ap_speed_mode(), 1, 4)], 0.56, 0.62, 0.72, 1.0)
             ry += 20
         end
         if toggle_row(3, if es then "Adelantamiento inteligente" else "Smart overtaking", if es then "Fast/Race pasar · Race contrario" else "Fast/Race pass · Race oncoming", B.cfg.overtake) then
@@ -1982,10 +2028,10 @@ vise.ui.on_hud(function()
             ui_sel = 6; ui_activate_row(1, 6, 0)
         end
         local cta = if B.state.auto == 2 then (if es then "Detener FSD" else "Disengage FSD") else (if es then "Ir al marcador" else "Drive to waypoint")
-        local cta_hov = ui_hit(mx, my, px + 16, ry + 2, pw - 32, 34)
-        vise.ui.draw_rect(px + 16, ry + 2, pw - 32, 34, 0.24, 0.42, 0.88, if cta_hov then 1.0 else 0.88, 11.0)
-        focus_ring(px + 14, ry, pw - 28, 38, 12.0, ui_sel == 7)
-        draw_text_centered(px + pw * 0.5, ry + 11, cta, 1.0, 1.0, 1.0, 1.0)
+        local cta_hov = phit(16, ry + 2, pw - 32, 34)
+        pr(16, ry + 2, pw - 32, 34, 0.24, 0.42, 0.88, if cta_hov then 1.0 else 0.88, 11.0)
+        focus_ring(14, ry, pw - 28, 38, 12.0, ui_sel == 7)
+        ptc(pw * 0.5, ry + 11, cta, 1.0, 1.0, 1.0, 1.0)
         if clicked and cta_hov then
             ui_sel = 7; ui_activate_row(1, 7, 0)
         end
@@ -1993,12 +2039,12 @@ vise.ui.on_hud(function()
     elseif ui_tab == 2 then
         local function krow(row_idx: number, label, key, vk)
             local foc = (ui_sel == row_idx)
-            local hov = ui_hit(mx, my, px + 16, ry, pw - 32, 34)
-            vise.ui.draw_rect(px + 16, ry, pw - 32, 34, 1.0, 1.0, 1.0, if foc then 0.09 elseif hov then 0.08 else 0.04, 10.0)
-            focus_ring(px + 16, ry, pw - 32, 34, 10.0, foc)
-            vise.ui.draw_text(px + 26, ry + 9, label, 0.94, 0.96, 0.98, 1.0)
+            local hov = phit(16, ry, pw - 32, 34)
+            pr(16, ry, pw - 32, 34, 1.0, 1.0, 1.0, if foc then 0.09 elseif hov then 0.08 else 0.04, 10.0)
+            focus_ring(16, ry, pw - 32, 34, 10.0, foc)
+            pt(26, ry + 9, label, 0.94, 0.96, 0.98, 1.0)
             local lst = (ui_rebind == key)
-            if btn(px + pw - 134, ry + 4, 108, 26, if lst then (if es then "Pulsa tecla..." else "Press key...") else vk_label(vk), lst) then
+            if btn(pw - 134, ry + 4, 108, 26, if lst then (if es then "Pulsa tecla..." else "Press key...") else vk_label(vk), lst) then
                 ui_sel = row_idx; ui_rebind = key; ui_prime_rebind()
             end
             ry += 38
@@ -2009,11 +2055,11 @@ vise.ui.on_hud(function()
         krow(4, if es then "Cancelar (freno)" else "Cancel brake (KB)", "kb_cancel_brake_vk", B.cfg.kb_cancel_brake_vk)
         local function prow(row_idx: number, label, val)
             local foc = (ui_sel == row_idx)
-            local hov = ui_hit(mx, my, px + 16, ry, pw - 32, 34)
-            vise.ui.draw_rect(px + 16, ry, pw - 32, 34, 1.0, 1.0, 1.0, if foc then 0.09 elseif hov then 0.08 else 0.04, 10.0)
-            focus_ring(px + 16, ry, pw - 32, 34, 10.0, foc)
-            vise.ui.draw_text(px + 26, ry + 9, label, 0.94, 0.96, 0.98, 1.0)
-            if btn(px + pw - 134, ry + 4, 108, 26, val, false) then
+            local hov = phit(16, ry, pw - 32, 34)
+            pr(16, ry, pw - 32, 34, 1.0, 1.0, 1.0, if foc then 0.09 elseif hov then 0.08 else 0.04, 10.0)
+            focus_ring(16, ry, pw - 32, 34, 10.0, foc)
+            pt(26, ry + 9, label, 0.94, 0.96, 0.98, 1.0)
+            if btn(pw - 134, ry + 4, 108, 26, val, false) then
                 ui_sel = row_idx; ui_activate_row(2, row_idx, 1)
             end
             ry += 38
@@ -2023,25 +2069,25 @@ vise.ui.on_hud(function()
         prow(7, if es then "Siguiente (mando)" else "Pad next", B.cfg.pad_next)
         prow(8, if es then "Freno mando" else "Pad brake cancel", B.cfg.pad_cancel_brake)
         prow(9, if es then "Gas mando" else "Pad gas cancel", B.cfg.pad_cancel_gas)
-        vise.ui.draw_text(px + 20, ry + 6, if es then "LB + D-Pad Arriba/Abajo y Numpad 2/- libres" else "LB + D-Pad Up/Down & Numpad 2/- stay free", 0.50, 0.56, 0.65, 1.0)
+        pt(20, ry + 6, if es then "LB + D-Pad Arriba/Abajo y Numpad 2/- libres" else "LB + D-Pad Up/Down & Numpad 2/- stay free", 0.50, 0.56, 0.65, 1.0)
     else
         -- Row 1: Language
-        local h1 = ui_hit(mx, my, px + 16, ry, pw - 32, 36)
-        vise.ui.draw_rect(px + 16, ry, pw - 32, 36, 1.0, 1.0, 1.0, if ui_sel == 1 then 0.09 elseif h1 then 0.08 else 0.04, 10.0)
-        focus_ring(px + 16, ry, pw - 32, 36, 10.0, ui_sel == 1)
-        vise.ui.draw_text(px + 28, ry + 10, if es then "Idioma" else "Language", 0.95, 0.96, 0.98, 1.0)
-        if btn(px + pw - 182, ry + 5, 76, 26, "English", not es) then ui_sel = 1; B.cfg.language = "en"; B.save_cfg() end
-        if btn(px + pw - 100, ry + 5, 76, 26, "Español", es) then ui_sel = 1; B.cfg.language = "es"; B.save_cfg() end
+        local h1 = phit(16, ry, pw - 32, 36)
+        pr(16, ry, pw - 32, 36, 1.0, 1.0, 1.0, if ui_sel == 1 then 0.09 elseif h1 then 0.08 else 0.04, 10.0)
+        focus_ring(16, ry, pw - 32, 36, 10.0, ui_sel == 1)
+        pt(28, ry + 10, if es then "Idioma" else "Language", 0.95, 0.96, 0.98, 1.0)
+        if btn(pw - 182, ry + 5, 76, 26, "English", not es) then ui_sel = 1; B.cfg.language = "en"; B.save_cfg() end
+        if btn(pw - 100, ry + 5, 76, 26, "Español", es) then ui_sel = 1; B.cfg.language = "es"; B.save_cfg() end
         ry += 41
         -- Row 2: Units (Auto / km/h / mph)
         local cur_u = B.cfg.units or "auto"
-        local h2 = ui_hit(mx, my, px + 16, ry, pw - 32, 36)
-        vise.ui.draw_rect(px + 16, ry, pw - 32, 36, 1.0, 1.0, 1.0, if ui_sel == 2 then 0.09 elseif h2 then 0.08 else 0.04, 10.0)
-        focus_ring(px + 16, ry, pw - 32, 36, 10.0, ui_sel == 2)
-        vise.ui.draw_text(px + 28, ry + 10, if es then "Unidades" else "Units", 0.95, 0.96, 0.98, 1.0)
-        if btn(px + pw - 208, ry + 5, 60, 26, "Auto", cur_u ~= "metric" and cur_u ~= "imperial") then ui_sel = 2; B.cfg.units = "auto"; B.save_cfg() end
-        if btn(px + pw - 144, ry + 5, 60, 26, "km/h", cur_u == "metric") then ui_sel = 2; B.cfg.units = "metric"; B.save_cfg() end
-        if btn(px + pw - 80, ry + 5, 60, 26, "mph", cur_u == "imperial") then ui_sel = 2; B.cfg.units = "imperial"; B.save_cfg() end
+        local h2 = phit(16, ry, pw - 32, 36)
+        pr(16, ry, pw - 32, 36, 1.0, 1.0, 1.0, if ui_sel == 2 then 0.09 elseif h2 then 0.08 else 0.04, 10.0)
+        focus_ring(16, ry, pw - 32, 36, 10.0, ui_sel == 2)
+        pt(28, ry + 10, if es then "Unidades" else "Units", 0.95, 0.96, 0.98, 1.0)
+        if btn(pw - 208, ry + 5, 60, 26, "Auto", cur_u ~= "metric" and cur_u ~= "imperial") then ui_sel = 2; B.cfg.units = "auto"; B.save_cfg() end
+        if btn(pw - 144, ry + 5, 60, 26, "km/h", cur_u == "metric") then ui_sel = 2; B.cfg.units = "metric"; B.save_cfg() end
+        if btn(pw - 80, ry + 5, 60, 26, "mph", cur_u == "imperial") then ui_sel = 2; B.cfg.units = "imperial"; B.save_cfg() end
         ry += 41
         if toggle_row(3, if es then "Mini-widget en vivo" else "Live mini-widget", if es then "Radar mientras conduce FSD" else "Show radar while FSD drives", B.cfg.widget_enabled) then
             ui_sel = 3; ui_activate_row(3, 3, 0)
@@ -2057,17 +2103,17 @@ vise.ui.on_hud(function()
         end
         local function step_row(row_idx: number, label: string, show_reset: boolean?)
             local foc = (ui_sel == row_idx)
-            local hov = ui_hit(mx, my, px + 16, ry, pw - 32, 32)
-            vise.ui.draw_rect(px + 16, ry, pw - 32, 32, 1.0, 1.0, 1.0, if foc then 0.09 elseif hov then 0.08 else 0.04, 10.0)
-            focus_ring(px + 16, ry, pw - 32, 32, 10.0, foc)
-            vise.ui.draw_text(px + 28, ry + 8, label, 0.94, 0.96, 0.98, 1.0)
+            local hov = phit(16, ry, pw - 32, 32)
+            pr(16, ry, pw - 32, 32, 1.0, 1.0, 1.0, if foc then 0.09 elseif hov then 0.08 else 0.04, 10.0)
+            focus_ring(16, ry, pw - 32, 32, 10.0, foc)
+            pt(28, ry + 8, label, 0.94, 0.96, 0.98, 1.0)
             if show_reset then
-                if btn(px + pw - 152, ry + 3, 50, 26, if es then "Reset" else "Reset", false) then
+                if btn(pw - 152, ry + 3, 50, 26, if es then "Reset" else "Reset", false) then
                     ui_sel = row_idx; B.cfg.widget_x = -1.0; B.cfg.widget_y = -1.0; B.save_cfg()
                 end
             end
-            if btn(px + pw - 96, ry + 3, 32, 26, "-", false) then ui_sel = row_idx; ui_activate_row(3, row_idx, -1) end
-            if btn(px + pw - 58, ry + 3, 32, 26, "+", false) then ui_sel = row_idx; ui_activate_row(3, row_idx, 1) end
+            if btn(pw - 96, ry + 3, 32, 26, "-", false) then ui_sel = row_idx; ui_activate_row(3, row_idx, -1) end
+            if btn(pw - 58, ry + 3, 32, 26, "+", false) then ui_sel = row_idx; ui_activate_row(3, row_idx, 1) end
             ry += 35
         end
         step_row(7, string.format(if es then "Escala: %.0f%%" else "Scale: %.0f%%", B.cfg.widget_scale * 100), false)
@@ -2076,10 +2122,10 @@ vise.ui.on_hud(function()
         step_row(10, if B.cfg.widget_y < 0 then (if es then "Posición Y: Auto" else "Widget Y: Auto") else string.format(if es then "Posición Y: %.0f" else "Widget Y: %.0f", B.cfg.widget_y), true)
         -- Row 11: Test toast
         local f11 = (ui_sel == 11)
-        local h11 = ui_hit(mx, my, px + 16, ry, pw - 32, 28)
-        vise.ui.draw_rect(px + 16, ry, pw - 32, 28, 0.24, 0.42, 0.88, if f11 then 0.45 elseif h11 then 0.34 else 0.22, 9.0)
-        focus_ring(px + 16, ry, pw - 32, 28, 9.0, f11)
-        draw_text_centered(px + pw * 0.5, ry + 6, if es then "Probar aviso" else "Test toast", 0.96, 0.98, 1.0, 1.0)
+        local h11 = phit(16, ry, pw - 32, 28)
+        pr(16, ry, pw - 32, 28, 0.24, 0.42, 0.88, if f11 then 0.45 elseif h11 then 0.34 else 0.22, 9.0)
+        focus_ring(16, ry, pw - 32, 28, 9.0, f11)
+        ptc(pw * 0.5, ry + 6, if es then "Probar aviso" else "Test toast", 0.96, 0.98, 1.0, 1.0)
         if clicked and h11 then ui_sel = 11; ui_activate_row(3, 11, 0) end
         ry += 33
         -- Row 12: Debug log
@@ -2089,15 +2135,15 @@ vise.ui.on_hud(function()
     end
 
     -- Footer: live radar/GPS telemetry + compact navigation hint
-    vise.ui.draw_line(px + 16, py + ph - 36, px + pw - 16, py + ph - 36, 1.0, 1.0, 1.0, 0.08, 1.0)
+    vise.ui.draw_line(px + 16.0 * k, py + (ph - 36.0) * k, px + (pw - 16.0) * k, py + (ph - 36.0) * k, 1.0, 1.0, 1.0, 0.08, math.max(1.0, k))
     local r_ok = B.radar_fresh()
     local g_ok = B.gps_event_active()
-    draw_circle_filled(px + 22, py + ph - 19, 3.5, if r_ok then 0.13 else 0.45, if r_ok then 0.77 else 0.49, if r_ok then 0.37 else 0.56, 1.0)
+    draw_circle_filled(px + 22.0 * k, py + (ph - 19.0) * k, 3.5 * k, if r_ok then 0.13 else 0.45, if r_ok then 0.77 else 0.49, if r_ok then 0.37 else 0.56, 1.0)
     local tel_txt = (if r_ok then "Radar 10 Hz" else (if es then "Radar off" else "Radar offline")) .. (if g_ok then " · GPS" else "")
-    vise.ui.draw_text(px + 30, py + ph - 26, tel_txt, if r_ok then 0.76 else 0.50, if r_ok then 0.84 else 0.55, if r_ok then 0.92 else 0.62, 1.0)
+    pt(30, ph - 26, tel_txt, if r_ok then 0.76 else 0.50, if r_ok then 0.84 else 0.55, if r_ok then 0.92 else 0.62, 1.0)
     local nav_hint = "LB/RB · D-Pad · A · B"
-    local nhw = vise.ui.measure_text(nav_hint)
-    vise.ui.draw_text(px + pw - 16 - (if B.is_finite(nhw) and nhw > 0 then nhw else 120.0), py + ph - 26, nav_hint, 0.50, 0.56, 0.65, 1.0)
+    local nhw = ui_measure_text(nav_hint) / k
+    pt(pw - 16 - nhw, ph - 26, nav_hint, 0.50, 0.56, 0.65, 1.0)
 end)
 
     return {

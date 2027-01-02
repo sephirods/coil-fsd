@@ -51,8 +51,8 @@ Drive across Vice City without touching the wheel. **Coil FSD** is a standalone 
 
 ## Quick Install
 
-1. Download **`CoilFSD-v2.4.0.zip`** from the [latest release](https://github.com/sephirods/coil-fsd/releases/latest).
-2. Extract the zip **directly into your VISE `bin` folder** (do **not** extract it into a `CoilFSD-v2.4.0/` subfolder). Your files must sit here:
+1. Download **`CoilFSD-v2.4.1.zip`** from the [latest release](https://github.com/sephirods/coil-fsd/releases/latest).
+2. Extract the zip **directly into your VISE `bin` folder** (do **not** extract it into a `CoilFSD-v2.4.1/` subfolder). Your files must sit here:
 
 ```text
 <your GTA VI / VISE folder>/
@@ -75,10 +75,10 @@ Drive across Vice City without touching the wheel. **Coil FSD** is a standalone 
 > **Troubleshooting (if `F1` does not appear):**
 > - Double-check all **5 files** are in the exact folders above (no extra subfolder from unzipping).
 > - Make sure you are on a **VISE build with working mod/plugin support** (`0.8.1+` or compatible loader such as Tequila/Vodka) and that no older autopilot mod (like `betterdriving`) is active at the same time.
-> - Open **`vise.log`** and confirm you see `fsd-radar: ready` and `Coil FSD v2.4.0 loaded`. If you report an issue, please attach **`vise.log`**.
+> - Open **`vise.log`** and confirm you see `fsd-radar: ready` and `Coil FSD v2.4.1 loaded`. If you report an issue, please attach **`vise.log`**.
 
 > **Optional — Glass Car Screen dashboard app:**
-> If you also use [Glass Car Screen](https://github.com/VantageXV/glass-car-screen), download **`CoilFSD-GlassCarScreen-v2.4.0.zip`** from the release and extract it into your `car-screen/apps/` folder (creates `car-screen/apps/coil-fsd/`). If you don't use Glass Car Screen, skip it — Coil FSD works identically without it.
+> If you also use [Glass Car Screen](https://github.com/VantageXV/glass-car-screen), download **`CoilFSD-GlassCarScreen-v2.4.1.zip`** from the release and extract it into your `car-screen/apps/` folder (creates `car-screen/apps/coil-fsd/`). If you don't use Glass Car Screen, skip it — Coil FSD works identically without it.
 >
 > *Supported Glass Car Screen vehicles (engine running):* **Benefactor Dubsta**, **Obey Animus**, **Benefactor Schafter S**, and **Enus Paragon**.
 

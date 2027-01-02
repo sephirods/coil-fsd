@@ -75,8 +75,7 @@ jobs:
               "If you use **[Glass Car Screen](https://github.com/VantageXV/glass-car-screen)**, the optional \`coil-fsd\` folder is already included inside \`CoilFSD-${TAG}.zip\` (at \`car-screen/apps/coil-fsd/\`) and also available standalone as **\`CoilFSD-GlassCarScreen-${TAG}.zip\`**. If you don't use Glass Car Screen, skip it — everything works identically without it." \
               "" \
               "### What's New in ${TAG}" \
-              "- **Manual units (\`Auto\` / \`km/h\` / \`mph\`):** Switch between metric and imperial anytime in **\`F1 → Display\`** — updates the HUD, speed limits, distances, altitudes, pop-up alerts, and Glass Car Screen." \
-              "- **Tequila Native support:** Added radar compatibility for the Tequila Native \`1.0.2.1\` build (thanks to \`evandroid\`)." \
+              "- **Fixed tiny \`F1\` menu & HUD on 1440p / 4K screens:** Automatically scales the settings panel, mini-widget, alerts, and text to match your display resolution (stays identical on 1080p). Fixes #5." \
               "" \
               "- For **GTA VI \`1.0.2.1\` (VISE)**." \
               > release_notes.md
